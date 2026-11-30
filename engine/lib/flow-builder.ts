@@ -146,6 +146,12 @@ interface Ctx {
   ambiguousAs: Set<string>;
   /** Origens desativadas: consumidor ativo recebe diagnostico, sem valor inventado. */
   skippedAs: Set<string>;
+  /** Receita com Teams: passo `skip` entra no canvas com `skip: true`. */
+  preserveSkipped: boolean;
+  /** `as` do gatilho Workbot. Pills `parameters.*` viram `queryParams`. */
+  teamsBotTriggerAs?: string;
+  /** Saída do último find_team_member, para o envio da mensagem. */
+  teamsUserPill?: string;
   /** `as` de workato_list que um foreach percorre. */
   loopedListLines: Set<string>;
   /**
@@ -365,6 +371,7 @@ function pills(input: string, ctx: Ctx, resolve = loopItemResolver(ctx)): string
     recipeId: ctx.recipeId,
     jobContextHits: ctx.jobContextHits,
     skippedAs: ctx.skippedAs,
+    teamsBotTriggerAs: ctx.teamsBotTriggerAs,
     invalidAs: ctx.ambiguousAs,
     projectVariables: ctx.projectVariables,
     catchFieldGaps: ctx.catchFieldGaps,
@@ -396,9 +403,13 @@ function isFallibleStep(step: any): boolean {
 // lastUpdatedDate e obrigatorio (z.string()) em trigger e em cada step (schema AP).
 let NOW = '1970-01-01T00:00:00.000Z';
 
+const TEAMS_PIECE = '@activepieces/piece-microsoft-teams';
+const TEAMS_PIECE_VERSION = '0.7.3';
+
 function pieceVersion(ctx: Ctx, pieceName: string): string {
   if (pieceName === PIPEFY_PIECE) return PIPEFY_PIECE_VERSION;
   if (pieceName === SUBFLOW_PIECE) return SUBFLOW_PIECE_VERSION;
+  if (pieceName === TEAMS_PIECE) return TEAMS_PIECE_VERSION;
   return ctx.kb.get(pieceName)?.version ?? '~latest';
 }
 
@@ -485,7 +496,7 @@ function assignNames(
   isRoot: boolean,
   varState: Map<string, string> = new Map(),
 ): void {
-  if (step.skip && step.as) ctx.skippedAs.add(step.as);
+  if (step.skip && step.as && !ctx.preserveSkipped) ctx.skippedAs.add(step.as);
 
   if (isRoot) {
     step.apName = 'trigger';
@@ -1225,6 +1236,17 @@ const CONTROL_FLOW_KEYWORDS = new Set([
 ]);
 
 function buildSkipped(step: ParsedStep, ctx: Ctx): any | null {
+  if (ctx.preserveSkipped && (step.keyword === 'action' || step.keyword === 'foreach')) {
+    const saved = step.skip;
+    step.skip = false;
+    try {
+      const built = step.keyword === 'action' ? buildAction(step, ctx) : buildLoop(step, ctx);
+      if (built && typeof built === 'object') built.skip = true;
+      return built ?? null;
+    } finally {
+      step.skip = saved;
+    }
+  }
   if (CONTROL_FLOW_KEYWORDS.has(step.keyword)) {
     ctx.todos.push(
       `DESATIVADO (${step.comment || step.keyword}): bloco \`${step.keyword}\` estava ` +
@@ -2992,6 +3014,295 @@ function buildUnmappedHttp(
   };
 }
 
+const TEAMS_GRAPH = 'https://graph.microsoft.com/v1.0';
+
+function teamsActiveRecord(input: Record<string, any>): Record<string, any> {
+  const type = String(input.block_type ?? '').trim();
+  const active = type && input[type] && typeof input[type] === 'object' && !Array.isArray(input[type])
+    ? input[type] as Record<string, any>
+    : null;
+  return active ?? input;
+}
+
+function teamsIsCard(input: Record<string, any>, active: Record<string, any>): boolean {
+  const type = String(input.block_type ?? '').toLowerCase();
+  if (type === 'text_block' || type === 'header_text') return false;
+  if (type.includes('button') || type.includes('fact') || type.includes('card')) return true;
+  return Boolean(active.button_title || active.link_to_open || active.open_url || active.fact_set || active.facts);
+}
+
+function teamsPieceStep(
+  name: string,
+  display: string,
+  actionName: string,
+  input: Record<string, any>,
+  ctx: Ctx,
+): any {
+  ctx.piecesUsed.add(TEAMS_PIECE);
+  const target: MapTarget = { piece: TEAMS_PIECE, name: actionName, kind: 'action' };
+  envelopeDynamicProps(input, ctx, target);
+  const missing = missingRequiredProps(ctx, target, input);
+  return {
+    name,
+    skip: false,
+    type: 'PIECE',
+    valid: missing.length === 0 && !hasTodoMarker(input),
+    settings: {
+      input,
+      pieceName: TEAMS_PIECE,
+      actionName,
+      pieceVersion: TEAMS_PIECE_VERSION,
+      propertySettings: propertySettings(input),
+      errorHandlingOptions: ERR(),
+    },
+    displayName: display,
+    lastUpdatedDate: NOW,
+  };
+}
+
+const TEAMS_CHAT_CODE = `export const code = async (inputs) => {
+  const userId = String(inputs.userId ?? '').trim();
+  if (!userId) throw new Error('userId vazio');
+  const raw = inputs.chats;
+  const list = raw && raw.body && Array.isArray(raw.body.value) ? raw.body.value
+    : raw && Array.isArray(raw.value) ? raw.value
+    : raw && raw.body && Array.isArray(raw.body) ? raw.body
+    : raw;
+  if (!Array.isArray(list)) throw new Error('lista de chats em formato inesperado');
+  const found = list.find((chat) => chat && chat.chatType === 'oneOnOne' && String(chat.id ?? '').includes(userId));
+  return { chat_id: found && found.id ? String(found.id) : '' };
+};
+`;
+
+const TEAMS_CARD_CODE = `export const code = async (inputs) => {
+  const webhook = (raw, cardId) => {
+    const text = String(raw ?? '').trim();
+    if (!text) return '';
+    if (!/^https?:\\/\\//i.test(text)) throw new Error('Cole a URL do webhook publicado');
+    if (/\\/test\\/?$/i.test(text)) throw new Error('Use a URL do webhook publicado, não a de teste');
+    const q = text.indexOf('?');
+    const base = (q === -1 ? text : text.slice(0, q)).replace(/\\/+$/, '').replace(/\\/sync$/, '');
+    const params = q === -1 ? '' : text.slice(q + 1);
+    const url = base + '/sync' + (params ? '?' + params : '');
+    if (!cardId) return url;
+    return url + (url.includes('?') ? '&' : '?') + 'cardid=' + encodeURIComponent(String(cardId));
+  };
+  const body = [];
+  if (inputs.header) body.push({ type: 'TextBlock', text: String(inputs.header), weight: 'Bolder', size: 'Large', wrap: true });
+  if (inputs.text) body.push({ type: 'TextBlock', text: String(inputs.text), wrap: true });
+  const facts = Array.isArray(inputs.facts) ? inputs.facts.filter((fact) => fact && String(fact.value ?? '').trim() !== '') : [];
+  if (facts.length) body.push({ type: 'FactSet', facts });
+  const actions = [];
+  if (inputs.buttonTitle || inputs.buttonUrl) {
+    actions.push({ type: 'Action.OpenUrl', title: String(inputs.buttonTitle || 'Abrir'), url: String(inputs.buttonUrl || '') });
+  }
+  if (inputs.urlResposta) {
+    actions.push({ type: 'Action.OpenUrl', title: String(inputs.tituloResposta || 'Responder'), url: webhook(inputs.urlResposta, inputs.cardId) });
+  }
+  const card = { type: 'AdaptiveCard', version: '1.4', body, actions };
+  return {
+    message: {
+      body: { contentType: 'html', content: '<attachment id="1"></attachment>' },
+      attachments: [{ id: '1', contentType: 'application/vnd.microsoft.card.adaptive', content: JSON.stringify(card) }],
+    },
+  };
+};
+`;
+
+function teamsGraphStep(name: string, display: string, method: string, url: string, body: unknown, ctx: Ctx): any {
+  ctx.piecesUsed.add(TEAMS_PIECE);
+  const input: Record<string, any> = {
+    method,
+    url,
+    headers: {},
+    queryParams: {},
+    body_type: 'json',
+  };
+  if (body !== undefined) input.body = body;
+  const target: MapTarget = { piece: TEAMS_PIECE, name: 'custom_api_call', kind: 'action' };
+  envelopeDynamicProps(input, ctx, target);
+  return {
+    name,
+    skip: false,
+    type: 'PIECE',
+    valid: !hasTodoMarker(input),
+    settings: {
+      input,
+      pieceName: TEAMS_PIECE,
+      actionName: 'custom_api_call',
+      pieceVersion: TEAMS_PIECE_VERSION,
+      propertySettings: propertySettings(input),
+      errorHandlingOptions: ERR(),
+    },
+    displayName: display,
+    lastUpdatedDate: NOW,
+  };
+}
+
+function buildTeamsMessage(name: string, display: string, sourceInput: Record<string, any>, ctx: Ctx): any {
+  const active = teamsActiveRecord(sourceInput);
+  const teamId = deepConvert(sourceInput.team_id ?? sourceInput.teamId ?? '', ctx);
+  const members = ctx.teamsUserPill || deepConvert(sourceInput.user_id ?? sourceInput.userId ?? active.user_id ?? '', ctx);
+  if (blankProp(teamId)) {
+    pushReviewNote(ctx, 'PROP', 'Falta o teamId do Teams. O campo ficou vazio. Não inventar valor.', '', name);
+  }
+  if (!teamsIsCard(sourceInput, active)) {
+    const text = deepConvert(active.text ?? active.header_text ?? sourceInput.text ?? sourceInput.message ?? '', ctx);
+    return teamsPieceStep(name, display, 'microsoft_teams_create_chat_and_send_message', {
+      teamId: teamId || '',
+      members,
+      contentType: 'text',
+      content: text,
+    }, ctx);
+  }
+  const userId = members || '';
+  const me = teamsGraphStep(name, 'Conta do Teams', 'GET', `${TEAMS_GRAPH}/me`, undefined, ctx);
+  const chats = teamsGraphStep(nextName(ctx, 'step'), 'Chats do Teams', 'GET', `${TEAMS_GRAPH}/chats`, undefined, ctx);
+  const finder = codeStep(nextName(ctx, 'step'), 'Achar chat', {
+    userId,
+    chats: `{{${chats.name}}}`,
+  }, TEAMS_CHAT_CODE, true);
+  const cardInput: Record<string, any> = {};
+  const header = active.header_text ?? active.header;
+  const text = active.text ?? active.text_block;
+  if (header != null && header !== '') cardInput.header = deepConvert(header, ctx);
+  if (text != null && text !== '') cardInput.text = deepConvert(typeof text === 'object' ? text.text ?? '' : text, ctx);
+  if (active.button_title) cardInput.buttonTitle = deepConvert(active.button_title, ctx);
+  if (active.link_to_open || active.open_url || active.url) {
+    cardInput.buttonUrl = deepConvert(active.link_to_open ?? active.open_url ?? active.url, ctx);
+  }
+  const raw = JSON.stringify(sourceInput);
+  if (/bot_command|action_submit/.test(raw)) {
+    cardInput.urlResposta = 'COLE_A_URL_DO_WEBHOOK';
+    cardInput.tituloResposta = deepConvert(active.button_title ?? 'Responder', ctx);
+    pushReviewNote(
+      ctx,
+      'PROP',
+      `Importar primeiro o flow do webhook e colar a URL publicada no passo ${name}. O Code acrescenta /sync e recusa a URL de teste.`,
+      '',
+      name,
+    );
+  }
+  const card = codeStep(nextName(ctx, 'step'), 'Card do Teams', cardInput, TEAMS_CARD_CODE, !hasTodoMarker(cardInput));
+  const post = (stepName: string, chatId: string) => teamsGraphStep(
+    stepName,
+    'Enviar card',
+    'POST',
+    `${TEAMS_GRAPH}/chats/${chatId}/messages`,
+    `{{${card.name}['message']}}`,
+    ctx,
+  );
+  const existing = post(nextName(ctx, 'step'), `{{${finder.name}['chat_id']}}`);
+  const created = teamsGraphStep(nextName(ctx, 'step'), 'Criar chat', 'POST', `${TEAMS_GRAPH}/chats`, {
+    chatType: 'oneOnOne',
+    members: [
+      { '@odata.type': '#microsoft.graph.aadUserConversationMember', roles: ['owner'], 'user@odata.bind': `${TEAMS_GRAPH}/users/{{${me.name}['id']}}` },
+      { '@odata.type': '#microsoft.graph.aadUserConversationMember', roles: ['owner'], 'user@odata.bind': `${TEAMS_GRAPH}/users('${userId}')` },
+    ],
+  }, ctx);
+  const createdPost = post(nextName(ctx, 'step'), `{{${created.name}['id']}}`);
+  appendToChain(created, createdPost);
+  const router = {
+    name: nextName(ctx, 'router'),
+    skip: false,
+    type: 'ROUTER',
+    valid: true,
+    settings: {
+      branches: [
+        {
+          branchName: 'Chat existe',
+          branchType: 'CONDITION',
+          conditions: [[{ firstValue: `{{${finder.name}['chat_id']}}`, operator: 'EXISTS' }]],
+        },
+        { branchName: 'Criar chat', branchType: 'FALLBACK' },
+      ],
+      executionType: 'EXECUTE_FIRST_MATCH',
+    },
+    children: [existing, created],
+    displayName: 'Chat do Teams',
+    lastUpdatedDate: NOW,
+  };
+  appendToChain(me, chats);
+  appendToChain(chats, finder);
+  appendToChain(finder, card);
+  appendToChain(card, router);
+  return me;
+}
+
+const TEAMS_CARD_ID_CODE = `export const code = async (inputs) => {
+  const cardid = String(inputs.cardid ?? '').trim();
+  if (!/^\\d+$/.test(cardid)) throw new Error('cardid inválido');
+  return { cardid };
+};
+`;
+
+function webhookReturnStep(name: string, ctx: Ctx): any {
+  ctx.piecesUsed.add(WEBHOOK_PIECE);
+  const input = {
+    responseType: 'raw',
+    fields: {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      body: '<!doctype html><meta charset="utf-8"><title>Confirmado</title><p>Confirmado.</p>',
+    },
+  };
+  return {
+    name,
+    skip: false,
+    type: 'PIECE',
+    valid: true,
+    settings: {
+      input,
+      pieceName: WEBHOOK_PIECE,
+      actionName: 'return_response',
+      pieceVersion: pieceVersion(ctx, WEBHOOK_PIECE),
+      propertySettings: { ...propertySettings(input), fields: { type: 'DYNAMIC' } },
+      errorHandlingOptions: ERR(),
+    },
+    displayName: 'Página de confirmação',
+    lastUpdatedDate: NOW,
+  };
+}
+
+function wrapTeamsBotReply(body: any | undefined, ctx: Ctx): any {
+  const check = codeStep(
+    nextName(ctx, 'step'),
+    'Validar cardid',
+    { cardid: "{{trigger['queryParams']['cardid']}}" },
+    TEAMS_CARD_ID_CODE,
+    true,
+  );
+  const page = webhookReturnStep(nextName(ctx, 'step'), ctx);
+  const chain = appendToChain(appendToChain(check, body), page) ?? check;
+  pushReviewNote(
+    ctx,
+    'TRIGGER',
+    'Gatilho bot_command virou Catch Webhook. Chamada sem user-agent não faz nada. O cardid vem de queryParams e a resposta é uma página HTML.',
+    '',
+    'trigger',
+  );
+  return {
+    name: nextName(ctx, 'router'),
+    skip: false,
+    type: 'ROUTER',
+    valid: true,
+    settings: {
+      branches: [
+        {
+          branchName: 'Navegador',
+          branchType: 'CONDITION',
+          conditions: [[{ firstValue: "{{trigger['headers']['user-agent']}}", operator: 'EXISTS' }]],
+        },
+        { branchName: 'Sem user-agent', branchType: 'FALLBACK' },
+      ],
+      executionType: 'EXECUTE_FIRST_MATCH',
+    },
+    children: [chain, null],
+    displayName: 'Ignorar pré-visualização',
+    lastUpdatedDate: NOW,
+  };
+}
+
 /** Conector sem mapa e sem endereço: o passo guarda a entrada e continua incompleto. */
 function buildUnmappedCode(
   name: string,
@@ -4400,6 +4711,21 @@ function blankProp(value: unknown): boolean {
   return value == null || value === '';
 }
 
+function firstOwn(value: unknown, ...keys: string[]): unknown {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  for (const key of keys) {
+    if (record[key] != null && record[key] !== '' && record[key] !== '=skip') return record[key];
+  }
+  for (const item of Object.values(record)) {
+    if (item && typeof item === 'object') {
+      const hit = firstOwn(item, ...keys);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
 function phaseFieldsBlank(value: unknown): boolean {
   if (blankProp(value)) return true;
   if (Array.isArray(value)) return value.length === 0;
@@ -4914,6 +5240,21 @@ function fillKnownProps(
   }
   if (target.piece === '@activepieces/piece-google-drive' && target.name === 'save_file_as_pdf') {
     copySource(input, sourceInput, ctx, 'documentId', 'fileId', 'file_id');
+  }
+  if (target.piece === TEAMS_PIECE && target.name === 'microsoft_teams_find_team_member') {
+    input.searchBy = 'email';
+    delete input.principal_name;
+    copySource(input, sourceInput, ctx, 'searchValue', 'principal_name', 'email', 'user_principal_name', 'userPrincipalName');
+    copySource(input, sourceInput, ctx, 'teamId', 'team_id', 'teamId');
+    if (blankProp(input.teamId)) {
+      pushReviewNote(
+        ctx,
+        'PROP',
+        'Falta o teamId do Teams. O campo ficou vazio. Não inventar valor.',
+        '',
+        'find_team_member',
+      );
+    }
   }
   if (target.piece === '@activepieces/piece-microsoft-teams' && target.name === 'microsoft_teams_send_channel_message') {
     copySource(input, sourceInput, ctx, 'channelId', 'channel');
@@ -5844,6 +6185,10 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
     return buildPipefyGraphql(name, display, opKey, sourceInput, ctx);
   }
 
+  if (collapseOpKey(opKey) === 'teams/post_blocks_message') {
+    return buildTeamsMessage(name, display, sourceInput, ctx);
+  }
+
   if (!entry || !entry.target) {
     // Passo desligado que nao tem piece: o cartao vazio do bloco de erro
     // ("Select an app and action", skip: true). Nao vira TODO no flow.
@@ -6051,6 +6396,15 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
       name,
     );
   }
+  if (
+    (t.name === 'custom_api_call' || t.name === 'send_request') &&
+    JSON.stringify(sourceInput).includes('configurePublicPhaseFormLink')
+  ) {
+    t = { piece: PIPEFY_PIECE, name: 'configurePublicPhaseFormLink', kind: 'action' };
+    ctx.piecesUsed.add(PIPEFY_PIECE);
+    const cardId = firstOwn(sourceInput, 'card_id', 'cardId');
+    input = { cardId: deepConvert(cardId ?? '', ctx), enable: true };
+  }
   const missing = waivedMissing(t, input, sourceInput, missingRequiredProps(ctx, t, input));
   noteWaivedPipefyOrg(ctx, t, input, name);
   if (missing.length) {
@@ -6166,6 +6520,9 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
     });
   }
   const pipefyStep = t.piece === PIPEFY_PIECE;
+  if (t.piece === TEAMS_PIECE && t.name === 'microsoft_teams_find_team_member') {
+    ctx.teamsUserPill = `{{${name}['result'][0]['userId']}}`;
+  }
   return {
     name,
     skip: false,
@@ -6298,7 +6655,7 @@ function convertCondition(
     firstValue: wrapTextCase(firstValue, lhs),
     secondValue: wrapTextCase(pills(peeledRhs?.inner ?? rawRhs, ctx, resolve), peeledRhs?.inner ?? rawRhs),
   };
-  if (mapped.operator.startsWith('TEXT_')) condition.caseSensitive = false;
+  if (mapped.operator.startsWith('TEXT_')) condition.caseSensitive = !caseMethod;
   return cellGroups(condition, false);
 }
 
@@ -7867,6 +8224,48 @@ function describeFilter(filter: WorkatoConditionsInput | undefined): string {
  * O `filter` do trigger Workato decide se o job roda. Nenhum piece trigger do
  * AP tem filtro proprio. A traducao fiel e envolver o corpo num ROUTER.
  */
+function pureDpPayload(value: unknown): { path?: unknown[]; line?: string } | null {
+  if (typeof value !== 'string') return null;
+  const match = value.match(PURE_DP);
+  if (!match?.[1]) return null;
+  try {
+    const parsed = JSON.parse(match[1].replace(/\\'/g, "'"));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const FIELD_ID_EQUALS = new Set(['equals_to', 'equals', 'eq']);
+
+/** `field.id equals <id>` do gatilho card_field_update cabe em fieldIds, não num router. */
+function fieldIdEqualsLiteral(cond: WorkatoCondition, triggerAs: string | undefined): string | null {
+  const dp = pureDpPayload(cond.lhs);
+  if (!dp || !Array.isArray(dp.path)) return null;
+  if (dp.path.map((part) => String(part)).join('.') !== 'field.id') return null;
+  if (triggerAs && dp.line && String(dp.line) !== triggerAs) return null;
+  if (!FIELD_ID_EQUALS.has(String(cond.operand ?? ''))) return null;
+  const rhs = String(cond.rhs ?? '').trim();
+  return /^\d+$/.test(rhs) ? rhs : null;
+}
+
+function hoistCardFieldIdFilter(root: ParsedStep): string[] {
+  const conds = conditionsOf(root.filter);
+  if (!conds.length) return [];
+  const join = String(root.filter?.operand ?? 'and').toLowerCase();
+  const ids: string[] = [];
+  const rest: WorkatoCondition[] = [];
+  for (const cond of conds) {
+    const id = fieldIdEqualsLiteral(cond, root.as);
+    if (id) ids.push(id);
+    else rest.push(cond);
+  }
+  if (!ids.length) return [];
+  if (rest.length && join !== 'and') return [];
+  root.filter = rest.length ? { ...root.filter, conditions: rest } : undefined;
+  return [...new Set(ids)];
+}
+
 function gateOnTriggerFilter(root: ParsedStep, nextAction: any | undefined, ctx: Ctx): any | undefined {
   if (!conditionsOf(root.filter).length) return nextAction;
 
@@ -7907,7 +8306,11 @@ function buildTrigger(root: ParsedStep, ctx: Ctx): any {
   if (String(root.provider ?? '').includes('recipe_function') && root.name === 'execute') {
     ctx.subflowResultLabels = resultLabelsFromSchema(root.input?.result_schema_json);
   }
+  const hoistedFieldIds = entry?.target?.name === 'cardFieldUpdated' ? hoistCardFieldIdFilter(root) : [];
   let nextAction = gateOnTriggerFilter(root, buildChain(root.children, ctx), ctx);
+  if (collapseOpKey(opKey) === 'teams/bot_command' && entry?.target?.name === 'catch_webhook') {
+    nextAction = wrapTeamsBotReply(nextAction, ctx);
+  }
 
   if (entry?.target?.kind === 'trigger') {
     const t = entry.target;
@@ -7928,6 +8331,13 @@ function buildTrigger(root: ParsedStep, ctx: Ctx): any {
     nextAction = prependCallableParams(nextAction, ctx);
     if (collapseOpKey(opKey) === 'pipefy/new_updated_card' && t.name === 'cardFieldUpdated') {
       pushReviewNote(ctx, 'TRIGGER', NEW_UPDATED_CARD_NOTE, '', 'trigger');
+    }
+    if (hoistedFieldIds.length && t.name === 'cardFieldUpdated') {
+      const current = webhookFieldIds(input.fieldIds);
+      const currentIds = current == null ? [] : (Array.isArray(current) ? current : [String(current)]);
+      const merged = [...new Set([...currentIds.filter((id) => /^\d+$/.test(id)), ...hoistedFieldIds])];
+      if (merged.length === 1) input.fieldIds = merged[0];
+      else if (merged.length) input.fieldIds = merged;
     }
     if (t.name === 'cardFieldUpdated' && root.sourceLabel && blankProp(input.fieldIds)) {
       pushReviewNote(
@@ -8613,6 +9023,12 @@ function indexPairsCode(keys: string[]): string {
   ].join('\n');
 }
 
+function recipeUsesTeams(step: ParsedStep): boolean {
+  const op = collapseOpKey(step.opKey ?? `${step.provider ?? ''}/${step.name ?? ''}`);
+  if (op.startsWith('teams/')) return true;
+  return step.children?.some(recipeUsesTeams) ?? false;
+}
+
 export function buildFlow(recipe: ParsedRecipe, merged: Record<string, MapEntry>, kb: Kb): BuildResult {
   NOW = new Date().toISOString();
   const ctx: Ctx = {
@@ -8621,6 +9037,10 @@ export function buildFlow(recipe: ParsedRecipe, merged: Record<string, MapEntry>
     asToName: new Map(),
     ambiguousAs: collectAmbiguousAliases(recipe.root),
     skippedAs: new Set(),
+    preserveSkipped: recipeUsesTeams(recipe.root),
+    teamsBotTriggerAs: collapseOpKey(`${recipe.root.provider ?? ''}/${recipe.root.name ?? ''}`) === 'teams/bot_command'
+      ? recipe.root.as
+      : undefined,
     loopedListLines: new Set(),
     loopScope: [],
     piecesUsed: new Set(),

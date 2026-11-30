@@ -1684,6 +1684,29 @@ export function collectRafaGaps(recipe, flow, steps) {
     ));
   }
 
+  if (Array.isArray(flow?.pieces)) {
+    const listed = new Set(flow.pieces.map((name) => String(name)));
+    for (const step of steps) {
+      if (step?.type !== 'PIECE' && step?.type !== 'PIECE_TRIGGER') continue;
+      const piece = pieceNameOf(step);
+      if (piece && !listed.has(piece)) {
+        gaps.push(finding(
+          'bloqueia',
+          'piece ausente',
+          `${step.name || 'passo'} usa ${piece} e o template não lista essa piece`,
+          step.name,
+        ));
+      }
+      if (step.settings && !Object.prototype.hasOwnProperty.call(step.settings, 'propertySettings')) {
+        gaps.push(finding(
+          'bloqueia',
+          'propertySettings',
+          `${step.name || 'passo'} sem propertySettings`,
+          step.name,
+        ));
+      }
+    }
+  }
   const graph = inspectFlowGraph(flow);
   if (graph.duplicateNames.length) {
     gaps.push(finding(

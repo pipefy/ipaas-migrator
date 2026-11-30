@@ -6243,10 +6243,17 @@
       "notes": "sem piece nativa; migrar de fora via HTTP (SAP SuccessFactors OData)."
     },
     "teams/bot_command": {
-      "target": null,
+      "target": {
+        "piece": "@activepieces/piece-webhook",
+        "name": "catch_webhook",
+        "kind": "trigger"
+      },
+      "fixedProps": {
+        "authType": "none"
+      },
       "difficulty": "medium",
       "manual": false,
-      "notes": "aprox. de bot command"
+      "notes": "Workbot bot_command vira Catch Webhook. Params em queryParams."
     },
     "teams/get_user_by_principal_name": {
       "target": {
@@ -6281,10 +6288,17 @@
       "manual": false
     },
     "teams_bot/bot_command": {
-      "target": null,
+      "target": {
+        "piece": "@activepieces/piece-webhook",
+        "name": "catch_webhook",
+        "kind": "trigger"
+      },
+      "fixedProps": {
+        "authType": "none"
+      },
       "difficulty": "medium",
       "manual": false,
-      "notes": "aprox. de bot command"
+      "notes": "Workbot bot_command vira Catch Webhook. Params em queryParams."
     },
     "teams_bot/get_user_by_principal_name": {
       "target": {

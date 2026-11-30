@@ -795,6 +795,8 @@ export type PillOptions = {
   projectVariables?: Map<string, string>;
   /** Campos do catch sem equivalente no iPaaS. O valor vira literal vazio. */
   catchFieldGaps?: Set<string>;
+  /** Gatilho Workbot: `parameters.card_id` vira `queryParams.cardid`. */
+  teamsBotTriggerAs?: string;
 };
 
 /** Marcador interno. `convertPills` tira do texto antes de devolver. */
@@ -1173,6 +1175,19 @@ function renderDataPill(
   const line = typeof rawLine === 'string' || typeof rawLine === 'number' ? String(rawLine) : undefined;
   const mapped = asToName.get(line ?? '');
   const mappedName = stepBindingName(mapped);
+  if (
+    options?.teamsBotTriggerAs &&
+    line === options.teamsBotTriggerAs &&
+    mappedName === 'trigger' &&
+    path[0] === 'parameters'
+  ) {
+    path = [
+      'queryParams',
+      ...path.slice(1).map((element) =>
+        typeof element === 'string' ? element.toLowerCase().replace(/_/g, '') : element,
+      ),
+    ];
+  }
 
   // O catch do Workato nao vira passo. A mensagem aponta para o step que falhou,
   // em ['error']['message'] (irmao de output). O `type` nao existe no iPaaS.

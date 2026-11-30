@@ -6,12 +6,21 @@ Há dois arquivos no histórico. O kit sem navegador saiu de linha em 23 set 202
 
 | Kit | Versão atual | Arquivo |
 | --- | --- | --- |
-| Com navegador (vigente) | 0.7.24 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
+| Com navegador (vigente) | 0.7.25 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
 | Sem navegador | descontinuado (0.4.3) | não empacota mais |
 
 O Cloud Agent e as skills do pipe interno têm outro histórico, no repositório: `docs/CHANGELOG.md`.
 
 Cada bloco abaixo descreve o tarball daquela data. O motor dentro do pacote é a foto do repositório na hora do `npm run pack-cliente`. O kit vigente para quem migra é o `main` de [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator).
+
+## 0.7.25 — 30 nov 2026
+
+O gatilho de campo atualizado usa a lista de campos em vez de um router quando o filtro é o id do campo. O Workbot do Teams manda texto ou card, e o `bot_command` vira webhook. A verificação recusa passo sem `propertySettings` ou piece fora da lista.
+
+- `field.id` igual a um id numérico entra em `fieldIds`.
+- Mensagem de texto do bloco ativo usa o conector nativo. Card usa a Graph. Sem `teamId`, o campo fica vazio.
+- `equals` diferencia maiúsculas, salvo quando a receita já pede upcase ou downcase.
+- `migrador-workato-cliente-navegador-0.7.25.tgz`
 
 ## 0.7.24 — 26 nov 2026
 
