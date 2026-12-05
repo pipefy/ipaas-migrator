@@ -74,7 +74,7 @@ function openaiYaml(skill) {
       ? '  display_name: "Migrador Workato (cliente, com navegador)"'
       : '  display_name: "Migrador Workato (cliente)"',
     nav
-      ? '  short_description: "Tutor 0.7.25: fieldIds no gatilho e Workbot do Teams"'
+      ? '  short_description: "Tutor 0.7.26: updateCard, Outlook Graph, Teams e routers"'
       : '  short_description: "Tutor: idioma, chave ou JSON, traduz, guia o Import"',
     nav
       ? '  default_prompt: "Instale o migrador com navegador e vamos migrar a receita."'

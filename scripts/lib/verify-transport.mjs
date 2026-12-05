@@ -1,9 +1,10 @@
 // Audita o flow iPaaS transportado contra a receita Workato.
 // Nao chama Pipefy. Nao edita mapa/KB.
+import { readFileSync } from 'node:fs';
 import { NO_AUTH_PIECES } from './bind-connections.mjs';
 import { PIPEFY_PIECE_VERSION } from '../../engine/lib/pipefy-piece.ts';
 import { SUBFLOW_PIECE_VERSION } from '../../engine/lib/subflow.ts';
-import { indexVariables, isEmptyListDeclare } from '../../engine/lib/variables.ts';
+import { indexVariables, isEmptyListDeclare, parseVarName, variableOp } from '../../engine/lib/variables.ts';
 import { inspectFlowGraph } from './flow-graph-guard.mjs';
 
 const CONNECTOR_SUFFIX = /_connector_\d+(?:_\d+)?$/;
@@ -395,6 +396,7 @@ function stepBlob(step) {
   const own = { ...step };
   for (const key of CHILD_KEYS) delete own[key];
   delete own.children;
+  delete own.continueOnFailureBranches;
   try {
     return JSON.stringify(own);
   } catch {
@@ -726,23 +728,65 @@ function httpHasBody(input) {
   return false;
 }
 
+const KB_PATH = new URL('../../kb/pieces-kb.slim.json', import.meta.url);
+let customApiDynamicCache = null;
+
+function customApiDynamicProps(pieceName) {
+  if (!customApiDynamicCache) {
+    customApiDynamicCache = new Map();
+    try {
+      const kb = JSON.parse(readFileSync(KB_PATH, 'utf8'));
+      for (const piece of kb.pieces ?? []) {
+        const action = (piece.actions ?? []).find((item) => item?.name === 'custom_api_call');
+        if (!action) continue;
+        const props = Array.isArray(action.props) ? action.props : [];
+        const urlDynamic = props.some((prop) => prop?.name === 'url' && prop?.type === 'DYNAMIC');
+        const bodyDynamic = props.some((prop) => prop?.name === 'body' && prop?.type === 'DYNAMIC');
+        customApiDynamicCache.set(piece.name, { urlDynamic, bodyDynamic });
+      }
+    } catch {
+      // sem KB, nao bloqueia por prop dinamica
+    }
+  }
+  return customApiDynamicCache.get(pieceName) ?? null;
+}
+
 /**
  * HTTP fora do padrao do conector: sem URL, ou POST/PUT/PATCH sem body_type
- * (o editor esconde o body e o step fica quebrado).
+ * (o editor esconde o body e o step fica quebrado), alem de custom_api_call com
+ * url/body DYNAMIC fora do envelope { url } / { data }.
  */
 export function collectHttpPadGaps(steps) {
   const empty = [];
   for (const step of steps) {
-    if (pieceNameOf(step) !== '@activepieces/piece-http') continue;
-    if (String(step.settings?.actionName ?? '') !== 'send_request') continue;
+    const piece = pieceNameOf(step);
+    const action = String(step.settings?.actionName ?? '');
     const input = step.settings?.input ?? {};
     const name = String(step.name ?? 'step');
-    if (!httpUrlOf(input) && input.response_is_binary !== true) {
-      empty.push({ step: name, reason: 'HTTP sem url' });
+    if (piece === '@activepieces/piece-http' && action === 'send_request') {
+      if (!httpUrlOf(input) && input.response_is_binary !== true) {
+        empty.push({ step: name, reason: 'HTTP sem url' });
+      }
+      const method = httpMethodOf(input);
+      if (method && !BODYLESS_HTTP.has(method) && httpHasBody(input) && !nonempty(input.body_type)) {
+        empty.push({ step: name, reason: 'HTTP sem body_type (body some no editor)' });
+      }
+      continue;
     }
-    const method = httpMethodOf(input);
-    if (method && !BODYLESS_HTTP.has(method) && httpHasBody(input) && !nonempty(input.body_type)) {
-      empty.push({ step: name, reason: 'HTTP sem body_type (body some no editor)' });
+    if (action === 'custom_api_call') {
+      const dyn = customApiDynamicProps(piece);
+      if (!dyn) continue;
+      if (dyn.urlDynamic && typeof input.url === 'string') {
+        empty.push({ step: name, reason: 'custom_api_call com url fora do envelope { url }' });
+      }
+      if (dyn.bodyDynamic && input.body != null && input.body !== '') {
+        const isPlainObj = typeof input.body === 'object' && !Array.isArray(input.body);
+        const hasEnvelope = isPlainObj && Object.prototype.hasOwnProperty.call(input.body, 'data');
+        const isEmptyObj = isPlainObj && Object.keys(input.body).length === 0;
+        if (!hasEnvelope && !isEmptyObj) {
+          empty.push({ step: name, reason: 'custom_api_call com body fora do envelope body.data' });
+        }
+      }
     }
   }
   return empty;
@@ -1718,6 +1762,19 @@ export function collectRafaGaps(recipe, flow, steps) {
   if (graph.missingNames.length) {
     gaps.push(finding('bloqueia', 'passo sem nome', `${graph.missingNames.length} passo(s) sem nome`));
   }
+  const badStepNames = [...new Set(
+    steps
+      .map((step) => String(step?.name ?? ''))
+      .filter((name) => /^step_\d+[a-z]+$/i.test(name)),
+  )];
+  if (badStepNames.length) {
+    gaps.push(finding(
+      'bloqueia',
+      'nome de step invalido',
+      `step com sufixo alfabetico (usar step_N numerico): ${badStepNames.join(', ')}`,
+      badStepNames[0],
+    ));
+  }
   if (graph.cycles.length) {
     gaps.push(finding('bloqueia', 'ciclo no grafo', `ciclo em: ${graph.cycles.join(', ')}`));
   }
@@ -1744,7 +1801,7 @@ export function collectRafaGaps(recipe, flow, steps) {
     ));
   }
 
-  if (/ap-formula-v1::\{(?:replace|remove)\(/.test(flowSource(flow))) {
+  if (hasSuspectApFormula(steps)) {
     gaps.push(finding(
       'revisar',
       'formula ap',
@@ -1753,6 +1810,122 @@ export function collectRafaGaps(recipe, flow, steps) {
   }
 
   return gaps;
+}
+
+function splitTopLevelSemicolons(inner) {
+  const args = [];
+  let current = '';
+  let quote = null;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      current += ch;
+      if (ch === '\\' && i + 1 < inner.length) {
+        current += inner[++i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth -= 1;
+    else if (ch === '{') braceDepth += 1;
+    else if (ch === '}') braceDepth -= 1;
+    if (parenDepth < 0 || braceDepth < 0) return null;
+    if (ch === ';' && parenDepth === 0 && braceDepth === 0) {
+      args.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (quote || parenDepth !== 0 || braceDepth !== 0) return null;
+  args.push(current.trim());
+  return args;
+}
+
+function hasNestedCallOutsideQuotesAndPills(text) {
+  let quote = null;
+  let braceDepth = 0;
+  let stripped = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < text.length) i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth -= 1;
+      continue;
+    }
+    if (braceDepth === 0) stripped += ch;
+  }
+  return /[a-zA-Z_][\w]*\s*\(/.test(stripped);
+}
+
+function isValidSingleReplace(expr) {
+  const trimmed = expr.trim();
+  if (!trimmed.startsWith('replace(') || !trimmed.endsWith(')')) return false;
+  const inner = trimmed.slice('replace('.length, -1);
+  const args = splitTopLevelSemicolons(inner);
+  if (!args || args.length !== 3 || args.some((arg) => !arg)) return false;
+  return !args.some((arg) => hasNestedCallOutsideQuotesAndPills(arg));
+}
+
+function hasSuspectApFormula(steps) {
+  let suspect = false;
+  const seen = new WeakSet();
+  const visit = (value) => {
+    if (suspect || value == null) return;
+    if (typeof value === 'string') {
+      if (!value.includes('ap-formula-v1::')) return;
+      const re = /ap-formula-v1::\{([\s\S]*?)\}::ap-formula-v1/g;
+      let matchedAny = false;
+      for (const match of value.matchAll(re)) {
+        matchedAny = true;
+        const expr = match[1].trim();
+        if (/(?:^|[^a-zA-Z0-9_])remove\s*\(/.test(expr)) {
+          suspect = true;
+          return;
+        }
+        if (/(?:^|[^a-zA-Z0-9_])replace\s*\(/.test(expr) && !isValidSingleReplace(expr)) {
+          suspect = true;
+          return;
+        }
+      }
+      if (!matchedAny && /ap-formula-v1::\{(?:replace|remove)\(/.test(value)) {
+        suspect = true;
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (typeof value === 'object') {
+      if (seen.has(value)) return;
+      seen.add(value);
+      for (const item of Object.values(value)) visit(item);
+    }
+  };
+  for (const step of steps) visit(step?.settings);
+  return suspect;
 }
 
 function elseAllowsAllMatch(node) {
@@ -1764,15 +1937,135 @@ function elseAllowsAllMatch(node) {
   return body.length === 1 && body[0]?.keyword === 'stop';
 }
 
+function ifReadsAndWrites(ifNode) {
+  const reads = { lines: new Set(), vars: new Set(), storage: new Set() };
+  const writes = { lines: new Set(), vars: new Set(), storage: new Set() };
+
+  const scanStrings = (value, target) => {
+    if (typeof value === 'string') {
+      for (const m of value.matchAll(/_\('data\.workato_variable\.([^.']+)/g)) {
+        target.vars.add(m[1]);
+        target.lines.add(m[1]);
+      }
+      for (const m of value.matchAll(/_dp\('(.+?)'\)/g)) {
+        try {
+          const dp = JSON.parse(m[1]);
+          if (dp?.line) {
+            const line = String(dp.line);
+            target.lines.add(line);
+            if (dp.provider === 'workato_variable') target.vars.add(line);
+          }
+        } catch {
+          // pill malformada: ignora
+        }
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) scanStrings(item, target);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      for (const item of Object.values(value)) scanStrings(item, target);
+    }
+  };
+
+  const storageKey = (step) => {
+    const provider = String(step.provider ?? '').toLowerCase();
+    const input = step.input ?? {};
+    const key = input.key ?? input.lookup_table_id ?? input.table_id ?? '';
+    return `${provider}:${String(key)}`;
+  };
+
+  scanStrings(ifNode.input, reads);
+
+  const walkBody = (block) => {
+    if (!Array.isArray(block)) return;
+    for (const step of block) {
+      if (!step || typeof step !== 'object' || step.skip === true) continue;
+      if (step.keyword === 'action' && step.as) writes.lines.add(String(step.as));
+
+      const provider = String(step.provider ?? '');
+      const op = variableOp(step);
+      if (op === 'declare' && step.as) {
+        writes.vars.add(String(step.as));
+      } else if (op) {
+        const ref = parseVarName(step.input?.name);
+        const varId = ref?.declareAs || String(step.input?.name ?? '').trim();
+        if (varId) writes.vars.add(varId);
+      } else if (provider === 'workato_list' && step.as) {
+        writes.vars.add(String(step.as));
+      }
+
+      if (/storage|store|lookup_table|workato_db_table/i.test(provider)) {
+        const name = String(step.name ?? '');
+        const key = storageKey(step);
+        if (/put|set|update|add|insert|append|delete|remove|clear|increment|create/i.test(name)) {
+          writes.storage.add(key);
+        } else if (/get|lookup|search|find|list|entries/i.test(name)) {
+          reads.storage.add(key);
+        }
+      }
+
+      if (step.input && typeof step.input === 'object') {
+        if (op) {
+          const { name: _ignored, ...rest } = step.input;
+          scanStrings(rest, reads);
+        } else {
+          scanStrings(step.input, reads);
+        }
+      }
+      if (step.source) scanStrings(step.source, reads);
+      if (Array.isArray(step.block)) walkBody(step.block);
+    }
+  };
+
+  walkBody(ifNode.block);
+  return { reads, writes };
+}
+
+function setsOverlap(a, b) {
+  for (const item of a) if (b.has(item)) return true;
+  return false;
+}
+
+function hasIfDependency(prevWrites, nextInfo) {
+  return (
+    setsOverlap(prevWrites.lines, nextInfo.reads.lines) ||
+    setsOverlap(prevWrites.vars, nextInfo.reads.vars) ||
+    setsOverlap(prevWrites.storage, nextInfo.reads.storage) ||
+    setsOverlap(prevWrites.vars, nextInfo.writes.vars) ||
+    setsOverlap(prevWrites.storage, nextInfo.writes.storage)
+  );
+}
+
 function siblingIfRun(code) {
   let found = false;
   const scan = (block) => {
     if (!Array.isArray(block) || found) return;
-    let streak = 0;
+    let groupSize = 0;
+    let groupWrites = { lines: new Set(), vars: new Set(), storage: new Set() };
     for (const child of block) {
-      if (child?.keyword === 'if' && child.skip !== true && elseAllowsAllMatch(child)) streak += 1;
-      else streak = 0;
-      if (streak >= 2) found = true;
+      if (child?.keyword === 'if' && child.skip !== true && elseAllowsAllMatch(child)) {
+        const info = ifReadsAndWrites(child);
+        if (groupSize > 0 && hasIfDependency(groupWrites, info)) {
+          groupSize = 1;
+          groupWrites = {
+            lines: new Set(info.writes.lines),
+            vars: new Set(info.writes.vars),
+            storage: new Set(info.writes.storage),
+          };
+        } else {
+          groupSize += 1;
+          for (const item of info.writes.lines) groupWrites.lines.add(item);
+          for (const item of info.writes.vars) groupWrites.vars.add(item);
+          for (const item of info.writes.storage) groupWrites.storage.add(item);
+        }
+        if (groupSize >= 2) found = true;
+      } else {
+        groupSize = 0;
+        groupWrites = { lines: new Set(), vars: new Set(), storage: new Set() };
+      }
       if (Array.isArray(child?.block)) scan(child.block);
     }
   };

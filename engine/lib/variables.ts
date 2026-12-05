@@ -367,6 +367,7 @@ function visitVariableRefs(
   step: ParsedStep,
   onAs: (as: string) => void,
   onScalarField: (as: string, field: string) => void,
+  options?: { ignoreSource?: boolean },
 ): void {
   const visit = (s: string): void => {
     for (const m of s.matchAll(/_\('data\.workato_variable\.([^.']+)(?:\.([^.'\)]+))?/g)) {
@@ -390,14 +391,14 @@ function visitVariableRefs(
   // `input.name` da propria escrita nao e leitura — e endereco do declare.
   const { name: _ignored, ...rest } = (step.input ?? {}) as Record<string, unknown>;
   walkStrings(rest, visit);
-  if (step.source) visit(step.source);
+  if (step.source && !options?.ignoreSource) visit(step.source);
   for (const pair of step.indexPairs ?? []) visit(pair.pill);
   walkStrings(step.filter, visit);
 }
 
-export function readsOf(step: ParsedStep): Set<string> {
+export function readsOf(step: ParsedStep, options?: { ignoreSource?: boolean }): Set<string> {
   const found = new Set<string>();
-  visitVariableRefs(step, (as) => found.add(as), () => {});
+  visitVariableRefs(step, (as) => found.add(as), () => {}, options);
   return found;
 }
 
@@ -405,7 +406,7 @@ export function readsOf(step: ParsedStep): Set<string> {
  * Campos escalares lidos por este passo (`as` do declare -> nomes dos campos).
  * `list_items` fica de fora: a lista continua numa chave so.
  */
-export function scalarFieldReads(step: ParsedStep): Map<string, Set<string>> {
+export function scalarFieldReads(step: ParsedStep, options?: { ignoreSource?: boolean }): Map<string, Set<string>> {
   const found = new Map<string, Set<string>>();
   visitVariableRefs(
     step,
@@ -416,6 +417,7 @@ export function scalarFieldReads(step: ParsedStep): Map<string, Set<string>> {
       set.add(field);
       found.set(as, set);
     },
+    options,
   );
   return found;
 }

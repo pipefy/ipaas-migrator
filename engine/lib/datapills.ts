@@ -4,7 +4,7 @@ import { decodeRubyStringEscape, parseRubyStringLiteral, parseRubyStringLiteralA
 
 const RUBY_METHODS = [
   'where', 'pluck', 'gsub', 'smart_join', 'split', 'slice_after', 'map', 'select',
-  'reject', 'to_s', 'to_i', 'to_f', 'strip', 'downcase', 'upcase', 'present?', 'blank?',
+  'reject', 'to_s', 'to_i', 'to_f', 'strip', 'lstrip', 'rstrip', 'downcase', 'upcase', 'present?', 'blank?',
 ];
 
 /** true se a string contem qualquer data pill / formula Workato. */
@@ -238,12 +238,41 @@ function convertQuoteGsubText(s: string): string | null {
   return body.replace(/\u0000(\d+)\u0000/g, (_match, index) => formulas[Number(index)]!);
 }
 
+/**
+ * `#{ {{pill}}.lstrip }` / `.rstrip` / `.strip` de 1 operacao dentro de texto
+ * interpolado (ou string Ruby) vira `ap-formula-v1::{trim(<pill>)}::ap-formula-v1`
+ * inline, sem abrir CODE nem deixar Ruby residual. Cadeias multioperacao ficam
+ * de fora para o compilador Ruby.
+ */
+function convertInlineTrimText(src: string, allowUnquote: boolean): string | null {
+  const call = /#\{\s*(\{\{[^{}]+\}\})\.(?:l|r)?strip(?:\(\))?\s*\}/g;
+  if (!call.test(src)) return null;
+  call.lastIndex = 0;
+  const formulas: string[] = [];
+  const masked = src.replace(call, (_match, pill: string) => {
+    formulas.push(wrapApFormula(`trim(${pill})`));
+    return `\u0000${formulas.length - 1}\u0000`;
+  });
+  if (masked.includes('#{') || detectRubyMethods(masked).length) return null;
+  let body: string | null = masked;
+  if (allowUnquote) {
+    const trimmed = masked.trim();
+    const unquoted = unquoteRubyString(trimmed);
+    body = unquoted ?? (trimmed.startsWith('"') || trimmed.startsWith("'") ? null : trimmed);
+  }
+  if (body == null) return null;
+  if ([...body].filter((ch) => ch === '\u0000').length !== formulas.length * 2) return null;
+  return body.replace(/\u0000(\d+)\u0000/g, (_match, index) => formulas[Number(index)]!);
+}
+
 /** Depois das pills virarem `{{...}}`, fecha `.upcase` / `[].include?` conhecidos. */
-function convertKnownRubyAfterPills(out: string): string | null {
+function convertKnownRubyAfterPills(out: string, isRubyExpr = true): string | null {
   let s = out.trim();
   if (s.startsWith('=')) s = s.slice(1).trim();
   const quoteStrip = convertQuoteGsubText(s);
   if (quoteStrip) return quoteStrip;
+  const inlineTrim = convertInlineTrimText(isRubyExpr ? s : out, isRubyExpr);
+  if (inlineTrim) return inlineTrim;
   // Limiar numérico que sobrou de uma comparação. Não é fórmula.
   if (/^-?\d+$/.test(s)) return s;
 
@@ -392,6 +421,10 @@ function convertCatalogFormula(src: string): string | null {
     const tokens = strftimeToApTokens(todayMinus[3]!);
     if (tokens) return `format_date(add_days(today(); -${todayMinus[1]}); ${tokens})`;
   }
+
+  // `{{pill}}.strip` / `.lstrip` / `.rstrip` — formula de 1 operacao inline.
+  const trimSingle = s.match(/^(\{\{[^{}]+\}\})\.(?:l|r)?strip(?:\(\))?$/);
+  if (trimSingle) return `trim(${trimSingle[1]})`;
 
   const firstItem = s.match(/^(\{\{[^{}]+\}\})\.first\(\)$/);
   if (firstItem) return `first_item(${firstItem[1]})`;
@@ -1040,6 +1073,23 @@ function segmentAliasOf(binding: StepBinding | undefined): ReadonlyMap<string, s
   return binding.segmentAlias;
 }
 
+/**
+ * Campo assignee do Pipefy (assignee_select). No Workato `fields.assignee.value`
+ * é o nome. Na piece do iPaaS `value` é o JSON `["Nome"]` e o nome está em
+ * `report_value`. Só o slug `assignee` ou `assignee_<n>`, não os hide
+ * `*_assignee` (texto curto, onde value e report_value coincidem com o texto gravado).
+ */
+function assigneeSelectReportValue(segments: PillPathSegment[]): PillPathSegment[] {
+  const fieldsAt = segments.lastIndexOf('fields');
+  if (fieldsAt < 0 || segments.length !== fieldsAt + 3) return segments;
+  const slug = segments[fieldsAt + 1];
+  if (segments[fieldsAt + 2] !== 'value' || typeof slug !== 'string') return segments;
+  if (!/^assignee(?:_\d+)?$/.test(slug)) return segments;
+  const next = segments.slice();
+  next[fieldsAt + 2] = 'report_value';
+  return next;
+}
+
 function renamePillSegment(
   alias: ReadonlyMap<string, string> | undefined,
   segment: PillPathSegment,
@@ -1237,7 +1287,7 @@ function renderDataPill(
   const columnAlias = segmentAliasOf(mapped);
   const render = () => {
     const stored = redirectScalarField(activeBinding, base,
-      withoutStripHead(activeBinding, aliasPillListHead(activeBinding, segments)));
+      withoutStripHead(activeBinding, aliasPillListHead(activeBinding, assigneeSelectReportValue(segments))));
     return renderPillTemplate(stored.base, stored.segments);
   };
 
@@ -1709,7 +1759,7 @@ export function convertPills(
   // Os atalhos (split/present/where) ainda precisam ver o indice fora da pill.
   if (out.startsWith('=')) out = out.slice(1);
 
-  const known = convertKnownRubyAfterPills(out);
+  const known = convertKnownRubyAfterPills(out, rubyExpression);
   if (known) return tidyJobContext(known);
 
   out = out.replace(/(\{\{[^{}]+\}\})((?:\[(?:\d+|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\])+)/g, (match, rendered, brackets) => {
@@ -1717,7 +1767,7 @@ export function convertPills(
     return segments ? appendPillPath(rendered, withoutRenderedHead(rendered, segments, asToName)) : '{{TODO_pill}}';
   });
 
-  const folded = convertKnownRubyAfterPills(out);
+  const folded = convertKnownRubyAfterPills(out, rubyExpression);
   if (folded) return tidyJobContext(folded);
 
   if (graphqlFormula) {

@@ -60,6 +60,7 @@ import {
   convertPills,
   containsMigrationMarker,
   detectRubyMethods,
+  hasPill,
   isRubyExpression,
   parseIncludeFormula,
   peelTrailingCaseMethod,
@@ -103,6 +104,7 @@ import {
   rewriteBatchIndex,
   SOURCE_KEY,
   VAR_PROVIDER,
+  updateFields,
   variableOp,
   writesValue,
   type VarDecl,
@@ -184,6 +186,12 @@ interface Ctx {
   composedFormulas?: WeakMap<object, Map<string, ComposedFormula>>;
   /** Variaveis Workato da receita e a estrategia escolhida para cada uma. */
   vars: VarIndex;
+  /** Cache linear de `store/get` ja emitidos no escopo atual (chave -> nome `var_get_*`). */
+  storeGetCache: Map<string, string>;
+  /** Valor dinamico (ex. array de split/Code) recem-gravado por `store/put` neste escopo linear. */
+  storeRecentValue: Map<string, string>;
+  /** Pilha de chaves gravadas dentro de blocos (router/loop/try) para invalidacao no escopo pai. */
+  storeWriteTrackers: Set<string>[];
   /** Labels do result_schema da recipe function, para o returnResponse. */
   subflowResultLabels: Map<string, string>;
   /** Code no começo que lê os parâmetros do callable em `trigger`, sem a chave `parameters`. */
@@ -327,6 +335,18 @@ function bindAs(ctx: Ctx, as: string | undefined, name: string, step: ParsedStep
       });
       return;
     }
+  }
+  if (
+    target?.piece === OUTLOOK_CALENDAR_PIECE &&
+    (target.name === 'custom_api_call' ||
+      (target.name === 'create_event' && outlookCreateEventNeedsCustomApiCall(step.input ?? {})))
+  ) {
+    ctx.asToName.set(as, {
+      name,
+      outputRoot: 'body',
+      segmentAlias: OUTLOOK_GRAPH_OUTPUT_ALIAS,
+    });
+    return;
   }
   const cardsByField =
     target?.name === 'getCardsByFieldValue' && !includeDoneIsFalse(step.input ?? {});
@@ -981,43 +1001,349 @@ function isAllMatchSibling(step: ParsedStep): boolean {
   return activeElse.length === 0 || (activeElse.length === 1 && activeElse[0]!.keyword === 'stop');
 }
 
-function conditionReads(step: ParsedStep, lines: Set<string>): boolean {
-  const raw = JSON.stringify(step.input ?? {});
-  for (const line of lines) if (raw.includes(`"line":"${line}"`) || raw.includes(`\\"line\\":\\"${line}\\"`)) return true;
-  return false;
+interface SiblingWrites {
+  /** `as` de passos ativos dentro de `if`s irmãos anteriores. */
+  lines: Set<string>;
+  /** `declareAs` de variáveis/listas escritas -> campos escalares ou `'*'` (toda a variável/lista). */
+  vars: Map<string, Set<string> | '*'>;
+  /** Chaves de Storage/lista/variável gravadas (`workato_list:<nome>`, `store` `key`, `input.name`). */
+  storageKeys: Set<string>;
+  /** Cards Pipefy mutados (`update_card`, `move_card`, `update_card_field`, etc.). */
+  mutatedCards: Set<string>;
+  /** Pipes Pipefy com cards mutados (para leituras por pipe). */
+  mutatedPipes: Set<string>;
+  /** Registros de database Pipefy mutados. */
+  mutatedRecords: Set<string>;
+  /** Lookup tables mutadas. */
+  mutatedLookupTables: Set<string>;
 }
 
-function collectActionLines(steps: ParsedStep[], out: Set<string>): void {
-  for (const step of steps) {
-    if (step.as && step.keyword === 'action' && !step.skip) out.add(step.as);
-    collectActionLines(step.children, out);
+const STORE_PROVIDERS = new Set(['store', 'storage', 'workato_storage', 'key_value', '@activepieces/piece-store']);
+const STORE_WRITE_ACTIONS = new Set([
+  'put',
+  'set',
+  'put_value',
+  'set_value',
+  'append',
+  'add_to_list',
+  'remove_value',
+  'remove_from_list',
+  'delete',
+  'delete_value',
+  'clear',
+  'update',
+]);
+const STORE_READ_ACTIONS = new Set(['get', 'get_value', 'read', 'fetch', 'list', 'exists']);
+
+const PIPEFY_CARD_MUTATIONS = new Set([
+  'pipefy/update_card',
+  'pipefy/update_card_field',
+  'pipefy/update_fields_values',
+  'pipefy/update_list_type_field',
+  'pipefy/move_card',
+  'pipefy/delete_card',
+  'pipefy/card_done',
+]);
+const PIPEFY_CARD_READS = new Set([
+  'pipefy/get_card_by_id',
+  'pipefy/get_card',
+  'pipefy/get_cards_by_field',
+  'pipefy/get_cards_by_phase',
+  'pipefy/find_cards',
+]);
+const PIPEFY_RECORD_MUTATIONS = new Set([
+  'pipefy/update_record',
+  'pipefy/update_record_field',
+  'pipefy/delete_record',
+]);
+const PIPEFY_RECORD_READS = new Set([
+  'pipefy/get_record_by_id',
+  'pipefy/get_table_record',
+  'pipefy/find_records',
+]);
+const LOOKUP_TABLE_WRITES = new Set([
+  'lookup_table/add_entry',
+  'lookup_table/add_batch_of_entries',
+  'lookup_table/update_entry',
+  'lookup_table/delete_entry',
+  'lookup_table/delete_entries',
+  'lookup_table/truncate',
+]);
+const LOOKUP_TABLE_READS = new Set([
+  'lookup_table/get_entry',
+  'lookup_table/get_entries',
+  'lookup_table/search_entries',
+]);
+
+function newSiblingWrites(): SiblingWrites {
+  return {
+    lines: new Set(),
+    vars: new Map(),
+    storageKeys: new Set(),
+    mutatedCards: new Set(),
+    mutatedPipes: new Set(),
+    mutatedRecords: new Set(),
+    mutatedLookupTables: new Set(),
+  };
+}
+
+function stepOpCollapsed(step: ParsedStep): string {
+  const raw = step.opKey ?? (step.provider && step.name ? `${step.provider}/${step.name}` : '');
+  return collapseOpKey(raw).toLowerCase();
+}
+
+function normalizeResourceKey(raw: unknown): string {
+  if (raw == null) return '*';
+  const text = String(raw).trim();
+  if (!text) return '*';
+  return text.replace(/^=\s*/, '').replace(/^#\{(.+)\}$/s, '$1').trim() || '*';
+}
+
+function pipefyCardResourceKey(step: ParsedStep): string {
+  const raw =
+    step.input?.card_id ??
+    step.input?.cardId ??
+    step.input?.id ??
+    step.input?.node_ID ??
+    step.input?.Node_Id ??
+    step.input?.node_id;
+  return normalizeResourceKey(raw);
+}
+
+function recordWrittenVar(writes: SiblingWrites, declareAs: string, fields?: string[]): void {
+  if (!declareAs) return;
+  if (!fields || fields.length === 0) {
+    writes.vars.set(declareAs, '*');
+    return;
+  }
+  const existing = writes.vars.get(declareAs);
+  if (existing === '*') return;
+  const set = existing ?? new Set<string>();
+  for (const field of fields) set.add(field);
+  writes.vars.set(declareAs, set);
+}
+
+function visitNestedStrings(node: unknown, visit: (s: string) => void): void {
+  if (typeof node === 'string') visit(node);
+  else if (Array.isArray(node)) {
+    for (const item of node) visitNestedStrings(item, visit);
+  } else if (node && typeof node === 'object') {
+    for (const value of Object.values(node)) visitNestedStrings(value, visit);
   }
 }
 
-/** IFs irmãos sem else (ou else que só para) viram um router que roda todo ramo verdadeiro. */
+function collectReferencedLinesFromValue(value: unknown, out: Set<string>): void {
+  visitNestedStrings(value, (s) => {
+    for (const m of s.matchAll(/_dp\('(.+?)'\)/g)) {
+      try {
+        const dp = JSON.parse(m[1]!);
+        if (dp?.line != null) out.add(String(dp.line));
+      } catch {
+        const fallback = m[1]!.match(/"line"\s*:\s*"([^"]+)"/);
+        if (fallback?.[1]) out.add(fallback[1]);
+      }
+    }
+    for (const m of s.matchAll(/_\('data\.[^.']+\.([^.')]+)/g)) {
+      if (m[1]) out.add(m[1]);
+    }
+  });
+}
+
+function hasLookupFormulaCall(value: unknown): boolean {
+  let found = false;
+  visitNestedStrings(value, (s) => {
+    if (!found && /\blookup\s*\(/i.test(s)) found = true;
+  });
+  return found;
+}
+
+function collectBranchWrites(steps: ParsedStep[], writes: SiblingWrites): void {
+  for (const step of steps) {
+    if (step.skip) continue;
+    if (step.as && step.keyword !== 'comment') writes.lines.add(step.as);
+
+    const op = stepOpCollapsed(step);
+    const slash = op.indexOf('/');
+    const provider = slash >= 0 ? op.slice(0, slash) : '';
+    const action = slash >= 0 ? op.slice(slash + 1) : '';
+    const vop = variableOp(step);
+
+    if (vop) {
+      if (vop === 'declare') {
+        if (step.as) recordWrittenVar(writes, step.as);
+        if (typeof step.input?.name === 'string' && step.input.name.trim()) {
+          writes.storageKeys.add(step.input.name.trim());
+        }
+      } else {
+        const ref = parseVarName(step.input?.name);
+        if (ref?.declareAs) {
+          if (vop === 'update') {
+            if (ref.field) recordWrittenVar(writes, ref.declareAs, [ref.field]);
+            else {
+              const fields = Object.keys(updateFields(step));
+              recordWrittenVar(writes, ref.declareAs, fields.length ? fields : undefined);
+            }
+          } else {
+            recordWrittenVar(writes, ref.declareAs);
+          }
+        }
+        if (typeof step.input?.name === 'string' && step.input.name.trim()) {
+          writes.storageKeys.add(step.input.name.trim());
+        }
+      }
+    } else if (step.name === 'put_variable' || op.endsWith('/put_variable')) {
+      if (step.as) recordWrittenVar(writes, step.as);
+      const ref = parseVarName(step.input?.name ?? step.input?.key);
+      if (ref?.declareAs) recordWrittenVar(writes, ref.declareAs, ref.field ? [ref.field] : undefined);
+      for (const rawKey of [step.input?.name, step.input?.key]) {
+        if (typeof rawKey === 'string' && rawKey.trim()) writes.storageKeys.add(rawKey.trim());
+      }
+    } else if (op === 'workato_list/accumulate_list_items' || op === 'workato_list/create_list') {
+      if (step.as) recordWrittenVar(writes, step.as);
+      const listName = String(step.input?.name ?? '').trim() || 'list';
+      writes.storageKeys.add(`workato_list:${listName}`);
+      writes.storageKeys.add(listName);
+    } else if (STORE_PROVIDERS.has(provider) && STORE_WRITE_ACTIONS.has(action)) {
+      const key = String(step.input?.key ?? step.input?.name ?? '').trim();
+      writes.storageKeys.add(key || '*');
+    }
+
+    if (PIPEFY_CARD_MUTATIONS.has(op)) {
+      writes.mutatedCards.add(pipefyCardResourceKey(step));
+      const pipeKey = normalizeResourceKey(step.input?.pipe_id ?? step.input?.pipeId);
+      if (pipeKey !== '*') writes.mutatedPipes.add(pipeKey);
+    }
+    if (PIPEFY_RECORD_MUTATIONS.has(op)) {
+      writes.mutatedRecords.add(normalizeResourceKey(step.input?.record_id ?? step.input?.recordId ?? step.input?.id));
+    }
+    if (LOOKUP_TABLE_WRITES.has(op)) {
+      writes.mutatedLookupTables.add(normalizeResourceKey(step.input?.lookup_table_id ?? step.input?.table_id));
+      if (step.sourceLabel?.trim()) writes.mutatedLookupTables.add(step.sourceLabel.trim());
+    }
+
+    collectBranchWrites(step.children, writes);
+  }
+}
+
+function collectSiblingWrites(step: ParsedStep, writes: SiblingWrites): void {
+  const { branches } = splitBranches(step);
+  collectBranchWrites(branches[0]?.children ?? [], writes);
+}
+
+function stepReadsOrConflicts(step: ParsedStep, writes: SiblingWrites, isConditionOnly: boolean): boolean {
+  const refs = new Set<string>();
+  collectReferencedLinesFromValue(step.input, refs);
+  if (step.source) collectReferencedLinesFromValue(step.source, refs);
+  if (step.indexPairs?.length) collectReferencedLinesFromValue(step.indexPairs, refs);
+  for (const line of refs) {
+    if (writes.lines.has(line) || writes.vars.has(line)) return true;
+  }
+
+  for (const as of readsOf(step)) {
+    if (writes.vars.has(as)) return true;
+  }
+
+  if (writes.mutatedLookupTables.size > 0 && hasLookupFormulaCall(step.input)) return true;
+  if (isConditionOnly) return false;
+
+  const op = stepOpCollapsed(step);
+  const slash = op.indexOf('/');
+  const provider = slash >= 0 ? op.slice(0, slash) : '';
+  const action = slash >= 0 ? op.slice(slash + 1) : '';
+  const vop = variableOp(step);
+
+  if (vop && vop !== 'declare') {
+    const ref = parseVarName(step.input?.name);
+    if (ref?.declareAs && writes.vars.has(ref.declareAs)) {
+      const prevFields = writes.vars.get(ref.declareAs)!;
+      if (prevFields === '*' || vop !== 'update') return true;
+      const nextFields = ref.field ? [ref.field] : Object.keys(updateFields(step));
+      if (nextFields.length === 0 || nextFields.some((field) => prevFields.has(field))) return true;
+    } else if (!ref && typeof step.input?.name === 'string' && writes.storageKeys.has(step.input.name.trim())) {
+      return true;
+    }
+  } else if (step.name === 'put_variable' || op.endsWith('/put_variable')) {
+    const ref = parseVarName(step.input?.name ?? step.input?.key);
+    if (ref?.declareAs && writes.vars.has(ref.declareAs)) return true;
+    for (const rawKey of [step.input?.name, step.input?.key]) {
+      if (typeof rawKey === 'string' && writes.storageKeys.has(rawKey.trim())) return true;
+    }
+  } else if (op === 'workato_list/accumulate_list_items' || op === 'workato_list/create_list') {
+    const listName = String(step.input?.name ?? '').trim() || 'list';
+    if (writes.storageKeys.has(`workato_list:${listName}`) || writes.storageKeys.has(listName)) return true;
+  } else if (STORE_PROVIDERS.has(provider) && (STORE_READ_ACTIONS.has(action) || STORE_WRITE_ACTIONS.has(action))) {
+    const key = String(step.input?.key ?? step.input?.name ?? '').trim();
+    if (writes.storageKeys.has('*') || !key || writes.storageKeys.has(key)) return true;
+  }
+
+  if (PIPEFY_CARD_READS.has(op) && writes.mutatedCards.size > 0) {
+    if (op === 'pipefy/get_card_by_id' || op === 'pipefy/get_card') {
+      const cardKey = pipefyCardResourceKey(step);
+      if (cardKey === '*' || writes.mutatedCards.has('*') || writes.mutatedCards.has(cardKey)) return true;
+    } else {
+      const pipeKey = normalizeResourceKey(step.input?.pipe_id ?? step.input?.pipeId);
+      if (pipeKey === '*' || writes.mutatedPipes.size === 0 || writes.mutatedPipes.has(pipeKey)) return true;
+    }
+  }
+  if (PIPEFY_RECORD_READS.has(op) && writes.mutatedRecords.size > 0) {
+    const recKey = normalizeResourceKey(step.input?.record_id ?? step.input?.recordId ?? step.input?.id);
+    if (recKey === '*' || writes.mutatedRecords.has('*') || writes.mutatedRecords.has(recKey)) return true;
+  }
+  if (LOOKUP_TABLE_READS.has(op) && writes.mutatedLookupTables.size > 0) {
+    const tableKey = normalizeResourceKey(step.input?.lookup_table_id ?? step.input?.table_id);
+    if (
+      tableKey === '*' ||
+      writes.mutatedLookupTables.has('*') ||
+      writes.mutatedLookupTables.has(tableKey) ||
+      (step.sourceLabel?.trim() && writes.mutatedLookupTables.has(step.sourceLabel.trim()))
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function branchDependsOn(steps: ParsedStep[], writes: SiblingWrites): boolean {
+  for (const step of steps) {
+    if (step.skip) continue;
+    if (stepReadsOrConflicts(step, writes, false)) return true;
+    if (branchDependsOn(step.children, writes)) return true;
+  }
+  return false;
+}
+
+/**
+ * Verdadeiro quando um `if` irmão posterior lê outputs, variáveis/Storage ou
+ * recursos mutados por um `if` irmão anterior. Nesse caso não pode entrar no
+ * mesmo `EXECUTE_ALL_MATCH` (que avalia todas as condições antes dos ramos).
+ */
+function siblingDependsOn(step: ParsedStep, writes: SiblingWrites): boolean {
+  if (stepReadsOrConflicts(step, writes, true)) return true;
+  const { branches } = splitBranches(step);
+  return branchDependsOn(branches[0]?.children ?? [], writes);
+}
+
+/** IFs irmãos sem else (ou else que só para) e sem dependência entre si viram um router que roda todo ramo verdadeiro. */
 function buildAllMatchRouter(group: ParsedStep[], ctx: Ctx): any {
   const name = nextName(ctx, 'router');
-  const written = new Set<string>();
   const branches: any[] = [];
   const children: any[] = [];
   let review = false;
   for (const step of group) {
-    if (conditionReads(step, written)) {
-      ctx.todos.push(
-        `ROUTER (${name}): a condição lê um passo de um if anterior. EXECUTE_ALL_MATCH avalia todas as condições antes; conferir a ordem.`,
-      );
-    }
     const { branches: split } = splitBranches(step);
-    const built = buildConditionGroups(split[0]?.conditionsInput, ctx);
-    const groups = resolveFormulas(built.groups, ctx, name) as any[][];
-    review = review || built.review || hasTodoMarker(groups);
+    const groups = withOverlay(ctx, variableOverlay(step, ctx), () => {
+      const built = buildConditionGroups(split[0]?.conditionsInput, ctx);
+      review = review || built.review;
+      return resolveFormulas(built.groups, ctx, name) as any[][];
+    });
+    review = review || hasTodoMarker(groups);
     branches.push({
       branchName: branchValueLabel(step),
       branchType: 'CONDITION',
       conditions: groups,
     });
-    children.push(buildChain(split[0]?.children ?? [], ctx) ?? null);
-    collectActionLines(split[0]?.children ?? [], written);
+    children.push(withStoreScope(ctx, true, () => buildChain(split[0]?.children ?? [], ctx) ?? null));
   }
   if (review) ctx.todos.push(`ROUTER (${name}): revisar condicoes do "if".`);
   return {
@@ -1104,8 +1430,16 @@ function buildChain(children: ParsedStep[], ctx: Ctx): any | undefined {
     const siblingGroup: ParsedStep[] = [];
     if (isAllMatchSibling(child)) {
       siblingGroup.push(child);
-      while (i + 1 < children.length && isAllMatchSibling(children[i + 1]!)) {
-        siblingGroup.push(children[++i]!);
+      const writes = newSiblingWrites();
+      collectSiblingWrites(child, writes);
+      while (
+        i + 1 < children.length &&
+        isAllMatchSibling(children[i + 1]!) &&
+        !siblingDependsOn(children[i + 1]!, writes)
+      ) {
+        const next = children[++i]!;
+        siblingGroup.push(next);
+        collectSiblingWrites(next, writes);
       }
     }
     const rawBuilt =
@@ -1256,8 +1590,89 @@ function buildSkipped(step: ParsedStep, ctx: Ctx): any | null {
   return null;
 }
 
-/** Step `store/get`, encadeado ANTES do passo que le a variavel. */
+function recordStoreWrite(key: unknown, ctx: Ctx): void {
+  if (typeof key !== 'string' || !key) return;
+  ctx.storeGetCache.delete(key);
+  ctx.storeRecentValue.delete(key);
+  for (const tracker of ctx.storeWriteTrackers) tracker.add(key);
+}
+
+function withStoreScope<T>(ctx: Ctx, inherit: boolean, fn: () => T): T {
+  const savedGet = ctx.storeGetCache;
+  const savedRecent = ctx.storeRecentValue;
+  const written = new Set<string>();
+  ctx.storeGetCache = inherit ? new Map(savedGet) : new Map();
+  ctx.storeRecentValue = inherit ? new Map(savedRecent) : new Map();
+  ctx.storeWriteTrackers.push(written);
+  try {
+    return fn();
+  } finally {
+    ctx.storeWriteTrackers.pop();
+    ctx.storeGetCache = savedGet;
+    ctx.storeRecentValue = savedRecent;
+    for (const key of written) {
+      ctx.storeGetCache.delete(key);
+      ctx.storeRecentValue.delete(key);
+    }
+  }
+}
+
+function isDirectArrayExpr(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || hasTodoMarker(trimmed)) return false;
+  if (/^\{\{var_get_\d+/.test(trimmed)) return false;
+  return /^\{\{[^{}]+\}\}$/.test(trimmed) || /^ap-formula-v1::\{[\s\S]+\}::ap-formula-v1$/.test(trimmed);
+}
+
+function parsePureVarPill(source: unknown): { as: string; field?: string } | null {
+  if (typeof source !== 'string') return null;
+  let s = source.trim();
+  if (s.startsWith('=')) s = s.slice(1).trim();
+  if (s.startsWith('#{') && s.endsWith('}')) s = s.slice(2, -1).trim();
+
+  const dpMatch = s.match(/^_dp\('((?:\\'|[^'])*)'\)$/);
+  if (dpMatch) {
+    const dp = dpPayload(dpMatch[1]!);
+    if (dp?.provider !== VAR_PROVIDER || !dp?.line) return null;
+    const path = Array.isArray(dp.path) ? dp.path : [];
+    if (path.some((part: unknown) => typeof part !== 'string') || path.length > 1) return null;
+    return { as: String(dp.line), field: typeof path[0] === 'string' ? path[0] : undefined };
+  }
+
+  const flatMatch = s.match(/^_\(['"]data\.workato_variable\.([^.'"]+)(?:\.([^.'"]+))?['"]\)$/);
+  if (flatMatch) {
+    return { as: flatMatch[1]!, field: flatMatch[2] };
+  }
+  return null;
+}
+
+/**
+ * Foreach sobre variavel gravada no Storage no mesmo escopo a partir de um
+ * array/split/Code: devolve a expressao direta do array para `LOOP_ON_ITEMS.items`.
+ */
+function directForeachVarSource(
+  source: unknown,
+  ctx: Ctx,
+): { as: string; key: string; expr: string } | null {
+  const ref = parsePureVarPill(source);
+  if (!ref) return null;
+  const decl = ctx.vars.decls.get(ref.as);
+  if (!decl || decl.strategy === 'linear') return null;
+  const key =
+    decl.kind === 'list'
+      ? decl.storeKey
+      : decl.storeKey || (ref.field ? scalarStorageKey(ref.field) : '');
+  if (!key) return null;
+  const expr = ctx.storeRecentValue.get(key);
+  if (!expr) return null;
+  return { as: ref.as, key, expr };
+}
+
+/** Step `store/get`, encadeado ANTES do passo que le a variavel (com reuso no mesmo escopo linear). */
 function injectStoreGet(key: string, label: string, ctx: Ctx): string {
+  const cached = ctx.storeGetCache.get(key);
+  if (cached) return cached;
   const name = nextName(ctx, 'var_get');
   const input = { key, store_scope: STORE_SCOPE };
   ctx.piecesUsed.add(STORE_PIECE);
@@ -1277,6 +1692,7 @@ function injectStoreGet(key: string, label: string, ctx: Ctx): string {
     displayName: `Ler variavel "${label}"`,
     lastUpdatedDate: NOW,
   });
+  ctx.storeGetCache.set(key, name);
   return name;
 }
 
@@ -1284,14 +1700,16 @@ function injectStoreGet(key: string, label: string, ctx: Ctx): string {
  * Para onde as pills de variavel deste passo devem apontar.
  *
  * `linear` vem do snapshot do pre-pass. `store` precisa de um `get` antes do
- * passo — um por variavel, mesmo que ela apareca varias vezes no input.
+ * passo — reutilizando o `get` anterior no mesmo escopo linear sem escrita intermediaria.
  */
 function variableOverlay(step: ParsedStep, ctx: Ctx): Map<string, StepBinding> | null {
   if (!ctx.vars.decls.size) return null;
   const overlay = new Map<string, StepBinding>(step.varSnapshot ?? []);
 
-  const reads = readsOf(step);
-  const fieldsByAs = scalarFieldReads(step);
+  const directSource = step.keyword === 'foreach' ? directForeachVarSource(step.source, ctx) : null;
+  const readOpts = directSource ? { ignoreSource: true } : undefined;
+  const reads = readsOf(step, readOpts);
+  const fieldsByAs = scalarFieldReads(step, readOpts);
   // As condicoes de `elsif` sao avaliadas no proprio router, mas moram nos
   // filhos: sem varrer aqui, a leitura delas ficaria sem `get`.
   if (step.keyword === 'if') {
@@ -1315,7 +1733,12 @@ function variableOverlay(step: ParsedStep, ctx: Ctx): Map<string, StepBinding> |
       continue;
     }
     const fields = fieldsByAs.get(as);
-    if (!fields?.size) continue;
+    if (!fields?.size) {
+      if (decl.storeKey) {
+        overlay.set(as, storeGetRef(injectStoreGet(decl.storeKey, decl.label, ctx)));
+      }
+      continue;
+    }
     const scalarFields = new Map<string, string>();
     for (const field of fields) {
       const key = decl.storeKey || scalarStorageKey(field);
@@ -1344,7 +1767,17 @@ function withOverlay<T>(ctx: Ctx, overlay: Map<string, StepBinding> | null, buil
 }
 
 function buildStep(step: ParsedStep, ctx: Ctx): any | null {
-  return withOverlay(ctx, variableOverlay(step, ctx), () => buildStepInner(step, ctx));
+  if (step.skip && !ctx.preserveSkipped) return buildStepInner(step, ctx);
+  const savedGet = new Map(ctx.storeGetCache);
+  const savedRecent = new Map(ctx.storeRecentValue);
+  const mark = ctx.pendingCode.length;
+  const built = withOverlay(ctx, variableOverlay(step, ctx), () => buildStepInner(step, ctx));
+  if (!built) {
+    ctx.storeGetCache = savedGet;
+    ctx.storeRecentValue = savedRecent;
+    ctx.pendingCode.length = mark;
+  }
+  return built;
 }
 
 function buildStepInner(step: ParsedStep, ctx: Ctx): any | null {
@@ -1624,7 +2057,7 @@ function replaceResidualRuby(value: any, harvest: Harvest, source: any, ctx: Ctx
   return value;
 }
 
-const FOREACH_INDEX_PILL = /^\{\{loop_\d+\['index'\]\}\}$/;
+const FOREACH_INDEX_PILL = /^\{\{(?:loop|repeat)_\d+\['index'\]\}\}$/;
 
 /** Step CODE que resolve as formulas de um step: devolve um campo por formula. */
 function formulaCodeStep(harvest: Harvest): any {
@@ -2124,14 +2557,27 @@ function lastStepName(head: any | undefined): string | undefined {
 
 function stepDepth(root: any, name: string | undefined): number | undefined {
   if (!name) return undefined;
+  const seen = new Set<any>();
   const walk = (step: any, depth: number): number | undefined => {
-    if (!step) return undefined;
+    if (!step || typeof step !== 'object' || seen.has(step)) return undefined;
+    seen.add(step);
     if (step.name === name) return depth;
     const next = walk(step.nextAction, depth + 1);
     if (next !== undefined) return next;
     if (step.firstLoopAction) {
       const inside = walk(step.firstLoopAction, depth + 1);
       if (inside !== undefined) return inside;
+    }
+    if (step.onFailureAction) {
+      const fail = walk(step.onFailureAction, depth + 1);
+      if (fail !== undefined) return fail;
+    }
+    const branches = step.continueOnFailureBranches;
+    if (branches && typeof branches === 'object') {
+      const onSuccess = walk(branches.onSuccess, depth + 1);
+      if (onSuccess !== undefined) return onSuccess;
+      const onFailure = walk(branches.onFailure, depth + 1);
+      if (onFailure !== undefined) return onFailure;
     }
     for (const child of step.children ?? []) {
       const branch = walk(child, depth + 1);
@@ -2434,13 +2880,19 @@ function noteProjectVariables(ctx: Ctx, anchorStepName?: string): void {
   );
 }
 
-function findStepByName(root: any, name: string | undefined): any | undefined {
-  if (!root || !name) return undefined;
+function findStepByName(root: any, name: string | undefined, seen = new Set<any>()): any | undefined {
+  if (!root || typeof root !== 'object' || !name || seen.has(root)) return undefined;
+  seen.add(root);
   if (root.name === name) return root;
+  const branches = root.continueOnFailureBranches;
   return (
-    findStepByName(root.nextAction, name) ??
-    findStepByName(root.firstLoopAction, name) ??
-    (root.children ?? []).map((child: any) => findStepByName(child, name)).find(Boolean)
+    findStepByName(root.nextAction, name, seen) ??
+    findStepByName(root.firstLoopAction, name, seen) ??
+    findStepByName(root.onFailureAction, name, seen) ??
+    (branches && typeof branches === 'object'
+      ? findStepByName(branches.onSuccess, name, seen) ?? findStepByName(branches.onFailure, name, seen)
+      : undefined) ??
+    (root.children ?? []).map((child: any) => findStepByName(child, name, seen)).find(Boolean)
   );
 }
 
@@ -2534,6 +2986,7 @@ function storeActionStep(
   ctx: Ctx,
 ): any {
   ctx.piecesUsed.add(STORE_PIECE);
+  if (!skip && actionName !== 'get') recordStoreWrite(input?.key, ctx);
   return {
     name,
     skip,
@@ -2643,15 +3096,19 @@ function buildScalarStore(
 
   let head: any;
   for (const [index, [field, value]] of entries.entries()) {
+    const key = decl.storeKey || scalarStorageKey(field);
     const put = storeActionStep(
       index === 0 ? name : nextName(ctx, 'var_put'),
       'put',
-      { key: decl.storeKey || scalarStorageKey(field), value, store_scope: STORE_SCOPE },
+      { key, value, store_scope: STORE_SCOPE },
       entries.length === 1 ? display : `Gravar variavel "${field}"`,
       valid,
       skip,
       ctx,
     );
+    if (!skip && valid && isDirectArrayExpr(value)) {
+      ctx.storeRecentValue.set(key, value.trim());
+    }
     head = appendToChain(head, put);
   }
   return head;
@@ -3016,6 +3473,45 @@ function buildUnmappedHttp(
 
 const TEAMS_GRAPH = 'https://graph.microsoft.com/v1.0';
 
+const TEAMS_DYNAMIC_DROPDOWN_PROPS = new Set([
+  'teamId',
+  'members',
+  'channelId',
+  'chatId',
+  'transcriptId',
+  'recordingId',
+]);
+
+function hasDynamicPillValue(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes('{{');
+  if (Array.isArray(value)) return value.some(hasDynamicPillValue);
+  if (value && typeof value === 'object') return Object.values(value).some(hasDynamicPillValue);
+  return false;
+}
+
+function teamsPropertySettings(
+  ctx: Ctx,
+  actionName: string,
+  input: Record<string, any>,
+): Record<string, any> {
+  const ps = propertySettings(input);
+  const propTypes = targetPropTypes(ctx, { piece: TEAMS_PIECE, name: actionName, kind: 'action' });
+  for (const [key, value] of Object.entries(input)) {
+    const type = propTypes.get(key);
+    const isDropdown =
+      type === 'DROPDOWN' ||
+      type === 'MULTI_SELECT_DROPDOWN' ||
+      TEAMS_DYNAMIC_DROPDOWN_PROPS.has(key);
+    if (isDropdown && hasDynamicPillValue(value)) {
+      ps[key] = { type: 'DYNAMIC' };
+    }
+  }
+  if (actionName === 'microsoft_teams_create_chat_and_send_message' && 'members' in input) {
+    ps.members = { type: 'DYNAMIC' };
+  }
+  return ps;
+}
+
 function teamsActiveRecord(input: Record<string, any>): Record<string, any> {
   const type = String(input.block_type ?? '').trim();
   const active = type && input[type] && typeof input[type] === 'object' && !Array.isArray(input[type])
@@ -3028,7 +3524,14 @@ function teamsIsCard(input: Record<string, any>, active: Record<string, any>): b
   const type = String(input.block_type ?? '').toLowerCase();
   if (type === 'text_block' || type === 'header_text') return false;
   if (type.includes('button') || type.includes('fact') || type.includes('card')) return true;
-  return Boolean(active.button_title || active.link_to_open || active.open_url || active.fact_set || active.facts);
+  return Boolean(
+    active.button_title ||
+    active.link_to_open ||
+    active.open_url ||
+    active.fact_set ||
+    active.facts ||
+    active.action_show_card,
+  );
 }
 
 function teamsPieceStep(
@@ -3052,7 +3555,7 @@ function teamsPieceStep(
       pieceName: TEAMS_PIECE,
       actionName,
       pieceVersion: TEAMS_PIECE_VERSION,
-      propertySettings: propertySettings(input),
+      propertySettings: teamsPropertySettings(ctx, actionName, input),
       errorHandlingOptions: ERR(),
     },
     displayName: display,
@@ -3111,16 +3614,25 @@ const TEAMS_CARD_CODE = `export const code = async (inputs) => {
 
 function teamsGraphStep(name: string, display: string, method: string, url: string, body: unknown, ctx: Ctx): any {
   ctx.piecesUsed.add(TEAMS_PIECE);
+  const upperMethod = method.toUpperCase();
+  const isGet = upperMethod === 'GET';
   const input: Record<string, any> = {
-    method,
+    method: upperMethod,
     url,
     headers: {},
     queryParams: {},
-    body_type: 'json',
+    body_type: isGet ? 'none' : 'json',
+    failsafe: false,
+    followRedirects: false,
+    response_is_binary: false,
   };
-  if (body !== undefined) input.body = body;
+  if (!isGet && body !== undefined) input.body = body;
   const target: MapTarget = { piece: TEAMS_PIECE, name: 'custom_api_call', kind: 'action' };
   envelopeDynamicProps(input, ctx, target);
+  if (isGet) {
+    input.body_type = 'none';
+    input.body = {};
+  }
   return {
     name,
     skip: false,
@@ -3142,7 +3654,8 @@ function teamsGraphStep(name: string, display: string, method: string, url: stri
 function buildTeamsMessage(name: string, display: string, sourceInput: Record<string, any>, ctx: Ctx): any {
   const active = teamsActiveRecord(sourceInput);
   const teamId = deepConvert(sourceInput.team_id ?? sourceInput.teamId ?? '', ctx);
-  const members = ctx.teamsUserPill || deepConvert(sourceInput.user_id ?? sourceInput.userId ?? active.user_id ?? '', ctx);
+  const rawMembers = ctx.teamsUserPill || deepConvert(sourceInput.user_id ?? sourceInput.userId ?? active.user_id ?? '', ctx);
+  const members = Array.isArray(rawMembers) ? String(rawMembers[0] ?? '') : rawMembers;
   if (blankProp(teamId)) {
     pushReviewNote(ctx, 'PROP', 'Falta o teamId do Teams. O campo ficou vazio. Não inventar valor.', '', name);
   }
@@ -3172,7 +3685,7 @@ function buildTeamsMessage(name: string, display: string, sourceInput: Record<st
     cardInput.buttonUrl = deepConvert(active.link_to_open ?? active.open_url ?? active.url, ctx);
   }
   const raw = JSON.stringify(sourceInput);
-  if (/bot_command|action_submit/.test(raw)) {
+  if (/bot_command|action_submit|action_show_card/.test(raw)) {
     cardInput.urlResposta = 'COLE_A_URL_DO_WEBHOOK';
     cardInput.tituloResposta = deepConvert(active.button_title ?? 'Responder', ctx);
     pushReviewNote(
@@ -3236,14 +3749,26 @@ const TEAMS_CARD_ID_CODE = `export const code = async (inputs) => {
 };
 `;
 
-function webhookReturnStep(name: string, ctx: Ctx): any {
+const WEBHOOK_CONFIRM_HTML =
+  '<!doctype html><meta charset="utf-8"><title>Confirmado</title><p>Confirmado.</p>';
+
+function webhookReturnStep(
+  name: string,
+  ctx: Ctx,
+  body = WEBHOOK_CONFIRM_HTML,
+  displayName = 'Página de confirmação',
+): any {
   ctx.piecesUsed.add(WEBHOOK_PIECE);
   const input = {
     responseType: 'raw',
+    respond: 'respond',
     fields: {
-      status: 200,
-      headers: { 'Content-Type': 'text/html; charset=utf-8' },
-      body: '<!doctype html><meta charset="utf-8"><title>Confirmado</title><p>Confirmado.</p>',
+      status: '200',
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      },
+      body,
     },
   };
   return {
@@ -3256,15 +3781,223 @@ function webhookReturnStep(name: string, ctx: Ctx): any {
       pieceName: WEBHOOK_PIECE,
       actionName: 'return_response',
       pieceVersion: pieceVersion(ctx, WEBHOOK_PIECE),
-      propertySettings: { ...propertySettings(input), fields: { type: 'DYNAMIC' } },
+      propertySettings: {
+        respond: { type: 'MANUAL' },
+        responseType: { type: 'MANUAL' },
+        fields: {
+          type: 'MANUAL',
+          schema: {
+            body: { type: 'LONG_TEXT', required: true, displayName: 'Raw Body' },
+            status: { type: 'NUMBER', required: false, displayName: 'Status', defaultValue: 200 },
+            headers: { type: 'OBJECT', required: false, displayName: 'Headers' },
+          },
+        },
+      },
       errorHandlingOptions: ERR(),
     },
-    displayName: 'Página de confirmação',
+    displayName,
     lastUpdatedDate: NOW,
   };
 }
 
-function wrapTeamsBotReply(body: any | undefined, ctx: Ctx): any {
+interface TeamsBotTextParam {
+  key: string;
+  label: string;
+}
+
+function normalizeTeamsBotParamKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/_/g, '');
+}
+
+function humanizeTeamsBotParam(raw: string): string {
+  const cleaned = raw.trim().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+  return cleaned ? cleaned[0]!.toUpperCase() + cleaned.slice(1) : 'Motivo';
+}
+
+function escapeTeamsHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function collectTeamsSchemaParams(raw: unknown, out: Map<string, TeamsBotTextParam>): void {
+  if (raw == null) return;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        collectTeamsSchemaParams(JSON.parse(trimmed), out);
+        return;
+      } catch {
+        // segue para divisão por separador
+      }
+    }
+    for (const token of trimmed.split(/[\s,;]+/)) {
+      const key = normalizeTeamsBotParamKey(token);
+      if (!key || key === 'cardid' || !/^[a-z][a-z0-9-]*$/.test(key)) continue;
+      if (!out.has(key)) out.set(key, { key, label: humanizeTeamsBotParam(token) });
+    }
+    return;
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        collectTeamsSchemaParams(item, out);
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        if (rec.text_input !== undefined) collectTeamsSchemaParams(rec.text_input, out);
+        const rawName = rec.name ?? rec.id ?? rec.key ?? rec.parameter_name;
+        if (typeof rawName === 'string' && rawName.trim()) {
+          const key = normalizeTeamsBotParamKey(rawName);
+          if (key && key !== 'cardid' && /^[a-z][a-z0-9-]*$/.test(key)) {
+            const label = typeof rec.label === 'string' && rec.label.trim()
+              ? rec.label.trim()
+              : typeof rec.title === 'string' && rec.title.trim()
+                ? rec.title.trim()
+                : humanizeTeamsBotParam(rawName);
+            out.set(key, { key, label });
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    if (rec.text_input !== undefined || rec.parameters !== undefined || rec.params !== undefined) {
+      if (rec.text_input !== undefined) collectTeamsSchemaParams(rec.text_input, out);
+      if (rec.parameters !== undefined) collectTeamsSchemaParams(rec.parameters, out);
+      if (rec.params !== undefined) collectTeamsSchemaParams(rec.params, out);
+      return;
+    }
+    const singleName = rec.name ?? rec.id ?? rec.key ?? rec.parameter_name;
+    if (typeof singleName === 'string' && singleName.trim()) {
+      collectTeamsSchemaParams([rec], out);
+      return;
+    }
+    for (const k of Object.keys(rec)) {
+      const key = normalizeTeamsBotParamKey(k);
+      if (!key || key === 'cardid' || !/^[a-z][a-z0-9-]*$/.test(key)) continue;
+      if (!out.has(key)) out.set(key, { key, label: humanizeTeamsBotParam(k) });
+    }
+  }
+}
+
+function collectTeamsBodyQueryParams(
+  node: unknown,
+  out: Map<string, TeamsBotTextParam>,
+  seen = new WeakSet<object>(),
+): void {
+  if (typeof node === 'string') {
+    for (const match of node.matchAll(/trigger\['queryParams'\]\['([^']+)'\]/g)) {
+      const raw = match[1] ?? '';
+      const key = normalizeTeamsBotParamKey(raw);
+      if (!key || key === 'cardid' || !/^[a-z][a-z0-9-]*$/.test(key)) continue;
+      if (!out.has(key)) out.set(key, { key, label: humanizeTeamsBotParam(raw) });
+    }
+    return;
+  }
+  if (!node || typeof node !== 'object') return;
+  if (seen.has(node)) return;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    for (const item of node) collectTeamsBodyQueryParams(item, out, seen);
+    return;
+  }
+  for (const value of Object.values(node)) collectTeamsBodyQueryParams(value, out, seen);
+}
+
+function collectTeamsRawChildParams(
+  node: unknown,
+  triggerAs: string | undefined,
+  out: Map<string, TeamsBotTextParam>,
+  seen = new WeakSet<object>(),
+): void {
+  if (typeof node === 'string') {
+    for (const match of node.matchAll(/_dp\('([^']+)'\)/g)) {
+      try {
+        const parsed = JSON.parse(match[1]!) as { line?: unknown; path?: unknown[] };
+        if (triggerAs && parsed.line != null && String(parsed.line) !== triggerAs) continue;
+        if (Array.isArray(parsed.path) && parsed.path[0] === 'parameters' && typeof parsed.path[1] === 'string') {
+          const raw = parsed.path[1];
+          const key = normalizeTeamsBotParamKey(raw);
+          if (!key || key === 'cardid' || !/^[a-z][a-z0-9-]*$/.test(key)) continue;
+          if (!out.has(key)) out.set(key, { key, label: humanizeTeamsBotParam(raw) });
+        }
+      } catch {
+        // ignora datapill malformada
+      }
+    }
+    return;
+  }
+  if (!node || typeof node !== 'object') return;
+  if (seen.has(node)) return;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    for (const item of node) collectTeamsRawChildParams(item, triggerAs, out, seen);
+    return;
+  }
+  for (const value of Object.values(node)) collectTeamsRawChildParams(value, triggerAs, out, seen);
+}
+
+function detectTeamsBotTextParam(root: ParsedStep | undefined, body: any | undefined): TeamsBotTextParam | null {
+  const found = new Map<string, TeamsBotTextParam>();
+  const src = root?.input ?? {};
+  for (const field of [
+    'parameters',
+    'params',
+    'command_parameters',
+    'parameters_schema',
+    'parameters_json',
+    'input_schema',
+    'text_input',
+    'action_show_card',
+  ]) {
+    if (src[field] !== undefined) collectTeamsSchemaParams(src[field], found);
+  }
+  if (root?.children?.length) {
+    collectTeamsRawChildParams(root.children, root.as, found);
+  }
+  collectTeamsBodyQueryParams(body, found);
+  if (found.size === 0) {
+    if (src.action_show_card === true || src.text_input === true) {
+      return { key: 'motivo', label: 'Motivo' };
+    }
+    return null;
+  }
+  const candidates = [...found.values()];
+  const preferred = candidates.find((p) => /motivo|justificativa|reason|observa|coment|comment|text|desc/.test(p.key));
+  return preferred ?? candidates[0]!;
+}
+
+function teamsTextInputCheckCode(paramKey: string): string {
+  const k = JSON.stringify(paramKey);
+  return [
+    'export const code = async (inputs) => {',
+    `  const valor = String(inputs[${k}] ?? '').trim();`,
+    `  return { hasMotivo: valor.length > 0 ? 'true' : 'false', [${k}]: valor };`,
+    '};',
+    '',
+  ].join('\n');
+}
+
+function teamsTextInputFormHtml(paramKey: string, label: string, cardIdStepName: string): string {
+  const safeLabel = escapeTeamsHtml(label);
+  const safeName = escapeTeamsHtml(paramKey);
+  return [
+    '<!doctype html>',
+    `<html lang="pt-BR"><head><meta charset="utf-8"><title>${safeLabel}</title></head>`,
+    '<body>',
+    '<form method="GET">',
+    `<input type="hidden" name="cardid" value="{{${cardIdStepName}['cardid']}}">`,
+    `<label for="${safeName}">${safeLabel}</label><br>`,
+    `<textarea id="${safeName}" name="${safeName}" rows="4" required></textarea><br>`,
+    '<button type="submit">Confirmar</button>',
+    '</form>',
+    '</body></html>',
+  ].join('');
+}
+
+function wrapTeamsBotReply(body: any | undefined, ctx: Ctx, root?: ParsedStep): any {
   const check = codeStep(
     nextName(ctx, 'step'),
     'Validar cardid',
@@ -3273,7 +4006,52 @@ function wrapTeamsBotReply(body: any | undefined, ctx: Ctx): any {
     true,
   );
   const page = webhookReturnStep(nextName(ctx, 'step'), ctx);
-  const chain = appendToChain(appendToChain(check, body), page) ?? check;
+  const textParam = detectTeamsBotTextParam(root, body);
+  let chain: any;
+  if (textParam) {
+    const checkParam = codeStep(
+      nextName(ctx, 'step'),
+      `Verificar ${textParam.key}`,
+      { [textParam.key]: `{{trigger['queryParams']['${textParam.key}']}}` },
+      teamsTextInputCheckCode(textParam.key),
+      true,
+    );
+    const confirmChain = appendToChain(body, page) ?? page;
+    const formPage = webhookReturnStep(
+      nextName(ctx, 'step'),
+      ctx,
+      teamsTextInputFormHtml(textParam.key, textParam.label, check.name),
+      `Formulário de ${textParam.label}`,
+    );
+    const paramRouter = {
+      name: nextName(ctx, 'router'),
+      skip: false,
+      type: 'ROUTER',
+      valid: true,
+      settings: {
+        branches: [
+          {
+            branchName: `Com ${textParam.key}`,
+            branchType: 'CONDITION',
+            conditions: [[{
+              firstValue: `{{${checkParam.name}['hasMotivo']}}`,
+              operator: 'TEXT_EXACTLY_MATCHES',
+              secondValue: 'true',
+              caseSensitive: true,
+            }]],
+          },
+          { branchName: 'Mostrar formulário', branchType: 'FALLBACK' },
+        ],
+        executionType: 'EXECUTE_FIRST_MATCH',
+      },
+      children: [confirmChain, formPage],
+      displayName: `Verificar ${textParam.key}`,
+      lastUpdatedDate: NOW,
+    };
+    chain = appendToChain(appendToChain(check, checkParam), paramRouter) ?? check;
+  } else {
+    chain = appendToChain(appendToChain(check, body), page) ?? check;
+  }
   pushReviewNote(
     ctx,
     'TRIGGER',
@@ -3672,7 +4450,9 @@ function splitLengthSource(input: Record<string, any>): { pill: string; separato
   });
   if (keys.length !== 1 || keys[0] !== 'size') return null;
   const raw = String(input.size).trim().replace(/^=\s*/, '');
-  const match = raw.match(/^(?:#\{)?(_dp\('(?:\\'|[^'])*'\))\}?\.split\(\s*(["'])([\s\S]*?)\2\s*\)\.length$/);
+  const match = raw.match(
+    /^(?:#\{)?(_dp\('(?:\\'|[^'])*'\))\}?\.split\(\s*(["'])([\s\S]*?)\2\s*\)\.(?:length|size|count)(?:\(\))?$/,
+  );
   if (!match) return null;
   const payload = match[1]!.replace(/^_dp\('/, '').replace(/'\)$/, '');
   if (!dpPayload(payload)) return null;
@@ -3731,8 +4511,27 @@ function buildSplitDocument(
   );
 }
 
+const SIZED_FROM_SOURCE_CODE = [
+  'export const code = async (inputs) => {',
+  '  const raw = inputs.source;',
+  '  const len = Array.isArray(raw) ? raw.length : Math.max(0, Math.floor(Number(raw) || 0));',
+  '  const items = Array.from({ length: len }, (_, i) => ({ seq_no: i + 1 }));',
+  '  return { items };',
+  '};',
+].join('\n');
+
+const SIZED_FROM_SIZE_CODE = [
+  'export const code = async (inputs) => {',
+  '  const raw = inputs.size;',
+  '  const len = Array.isArray(raw) ? raw.length : Math.max(0, Math.floor(Number(raw) || 0));',
+  '  const items = Array.from({ length: len }, (_, i) => ({ seq_no: i + 1 }));',
+  '  return { items };',
+  '};',
+].join('\n');
+
 function buildCreateList(name: string, display: string, step: ParsedStep, ctx: Ctx): any {
-  const split = splitLengthSource(step.input ?? {});
+  const input = step.input ?? {};
+  const split = splitLengthSource(input);
   if (split) {
     const source = resolveFormulas(deepConvert(`#{${split.pill}}`, ctx), ctx, name);
     return codeStep(
@@ -3743,8 +4542,31 @@ function buildCreateList(name: string, display: string, step: ParsedStep, ctx: C
       !hasTodoMarker({ source }),
     );
   }
-  const payload = createListPayload(step.input ?? {});
-  if (payload === undefined) return codeStep(name, display, {}, CREATE_LIST_CODE, true);
+  const payload = createListPayload(input);
+  if (payload === undefined) {
+    const sized = sizedArrayLength(input);
+    if (sized) {
+      const source = resolveFormulas(deepConvert(`#{_dp('${sized.raw}')}`, ctx), ctx, name);
+      return codeStep(
+        name,
+        display,
+        { source },
+        SIZED_FROM_SOURCE_CODE,
+        !hasTodoMarker({ source }),
+      );
+    }
+    if (input.size != null && hasPill(String(input.size))) {
+      const size = resolveFormulas(deepConvert(input.size, ctx), ctx, name, input.size);
+      return codeStep(
+        name,
+        display,
+        { size },
+        SIZED_FROM_SIZE_CODE,
+        !hasTodoMarker({ size }),
+      );
+    }
+    return codeStep(name, display, {}, CREATE_LIST_CODE, true);
+  }
   const items = resolveFormulas(deepConvert(payload, ctx), ctx, name);
   const code = [
     'export const code = async (inputs) => {',
@@ -4828,6 +5650,347 @@ function zipFileUrls(fileList: unknown, ctx: Ctx): unknown {
   return deepConvert(fileList, ctx);
 }
 
+const OUTLOOK_CALENDAR_PIECE = '@activepieces/piece-microsoft-outlook-calendar';
+const OUTLOOK_GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
+const OUTLOOK_CUSTOM_API_TARGET: MapTarget = {
+  piece: OUTLOOK_CALENDAR_PIECE,
+  name: 'custom_api_call',
+  kind: 'action',
+};
+const OUTLOOK_GRAPH_OUTPUT_ALIAS: ReadonlyMap<string, string> = new Map([
+  ['ID', 'id'],
+  ['Subject', 'subject'],
+  ['Body', 'body'],
+  ['Content', 'content'],
+  ['ContentType', 'contentType'],
+  ['Start', 'start'],
+  ['End', 'end'],
+  ['DateTime', 'dateTime'],
+  ['TimeZone', 'timeZone'],
+  ['Location', 'location'],
+  ['DisplayName', 'displayName'],
+  ['Attendees', 'attendees'],
+  ['WebLink', 'webLink'],
+  ['ICalUId', 'iCalUId'],
+  ['IsAllDay', 'isAllDay'],
+  ['IsOnlineMeeting', 'isOnlineMeeting'],
+  ['OnlineMeetingUrl', 'onlineMeetingUrl'],
+]);
+const OUTLOOK_BODY_KEYS = ['Body', 'body', 'BodyContent', 'body_content', 'Description', 'description'] as const;
+const OUTLOOK_ATTENDEE_KEYS = [
+  'Attendees',
+  'attendees',
+  'RequiredAttendees',
+  'required_attendees',
+  'OptionalAttendees',
+  'optional_attendees',
+] as const;
+
+function hasOutlookFieldValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === '=skip') return false;
+  if (typeof value === 'string') return value.trim() !== '';
+  if (Array.isArray(value)) return value.some((item) => hasOutlookFieldValue(item));
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if ('content' in obj || 'Content' in obj) {
+      return hasOutlookFieldValue(obj.content ?? obj.Content);
+    }
+    return Object.entries(obj).some(([k, v]) => k !== 'contentType' && k !== 'ContentType' && hasOutlookFieldValue(v));
+  }
+  return true;
+}
+
+function outlookCreateEventNeedsCustomApiCall(sourceInput: Record<string, any> | undefined): boolean {
+  if (!sourceInput || typeof sourceInput !== 'object') return false;
+  for (const key of OUTLOOK_BODY_KEYS) {
+    if (hasOutlookFieldValue(sourceInput[key])) return true;
+  }
+  for (const key of OUTLOOK_ATTENDEE_KEYS) {
+    if (hasOutlookFieldValue(sourceInput[key])) return true;
+  }
+  return false;
+}
+
+function firstOutlookValue(obj: Record<string, any>, ...keys: string[]): any {
+  for (const key of keys) {
+    if (hasOutlookFieldValue(obj[key])) return obj[key];
+  }
+  return undefined;
+}
+
+function splitTopLevelEmails(text: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let braceDepth = 0;
+  let inFormula = false;
+  for (let i = 0; i < text.length; i++) {
+    if (!inFormula && text.startsWith('ap-formula-v1::', i)) {
+      inFormula = true;
+      current += 'ap-formula-v1::';
+      i += 'ap-formula-v1::'.length - 1;
+      continue;
+    }
+    if (inFormula && text.startsWith('::ap-formula-v1', i)) {
+      inFormula = false;
+      current += '::ap-formula-v1';
+      i += '::ap-formula-v1'.length - 1;
+      continue;
+    }
+    if (!inFormula && text[i] === '{' && text[i + 1] === '{') {
+      braceDepth++;
+      current += '{{';
+      i++;
+      continue;
+    }
+    if (!inFormula && braceDepth > 0 && text[i] === '}' && text[i + 1] === '}') {
+      braceDepth--;
+      current += '}}';
+      i++;
+      continue;
+    }
+    if (!inFormula && braceDepth === 0 && (text[i] === ';' || text[i] === ',')) {
+      const trimmed = current.trim();
+      if (trimmed) parts.push(trimmed);
+      current = '';
+      continue;
+    }
+    current += text[i];
+  }
+  const trimmed = current.trim();
+  if (trimmed) parts.push(trimmed);
+  return parts;
+}
+
+function normalizeOutlookAttendeeType(rawType: unknown, defaultType: string, ctx: Ctx): any {
+  if (!hasOutlookFieldValue(rawType)) return defaultType;
+  if (typeof rawType === 'string' && !rawType.includes('_dp(') && !rawType.trim().startsWith('=')) {
+    const lower = rawType.trim().toLowerCase();
+    if (lower === 'required' || lower === 'optional' || lower === 'resource') return lower;
+  }
+  return deepConvert(rawType, ctx);
+}
+
+function normalizeOutlookAttendees(raw: unknown, defaultType: 'required' | 'optional', ctx: Ctx): Array<Record<string, any>> {
+  if (!hasOutlookFieldValue(raw)) return [];
+  if (Array.isArray(raw)) {
+    return raw.flatMap((item) => normalizeOutlookAttendees(item, defaultType, ctx));
+  }
+  if (typeof raw === 'string') {
+    const converted = deepConvert(raw, ctx);
+    if (raw.trim().startsWith('=') || typeof converted !== 'string') {
+      return [{ emailAddress: { address: converted }, type: defaultType }];
+    }
+    return splitTopLevelEmails(converted).map((address) => ({
+      emailAddress: { address },
+      type: defaultType,
+    }));
+  }
+  if (typeof raw === 'object' && raw !== null) {
+    const entry = raw as Record<string, any>;
+    const emailObj = entry.emailAddress ?? entry.EmailAddress ?? entry.email_address;
+    const address =
+      emailObj && typeof emailObj === 'object' && !Array.isArray(emailObj)
+        ? firstOutlookValue(emailObj, 'address', 'Address', 'email', 'Email')
+        : firstOutlookValue(entry, 'address', 'Address', 'email', 'Email', 'EmailAddress', 'emailAddress', 'email_address');
+    const name =
+      emailObj && typeof emailObj === 'object' && !Array.isArray(emailObj)
+        ? firstOutlookValue(emailObj, 'name', 'Name')
+        : firstOutlookValue(entry, 'name', 'Name');
+    const type = normalizeOutlookAttendeeType(entry.type ?? entry.Type, defaultType, ctx);
+    if (address !== undefined) {
+      const emailAddress: Record<string, any> = { address: deepConvert(address, ctx) };
+      if (name !== undefined) emailAddress.name = deepConvert(name, ctx);
+      return [{ emailAddress, type }];
+    }
+  }
+  return [];
+}
+
+function buildOutlookDateTime(
+  rawDate: unknown,
+  rawZone: unknown,
+  fallbackZone: unknown,
+  ctx: Ctx,
+): Record<string, any> | undefined {
+  if (!hasOutlookFieldValue(rawDate)) return undefined;
+  if (typeof rawDate === 'object' && rawDate !== null && !Array.isArray(rawDate)) {
+    const obj = rawDate as Record<string, any>;
+    const dt = firstOutlookValue(obj, 'dateTime', 'DateTime', 'date_time', 'start', 'end');
+    if (dt === undefined) return undefined;
+    const tz = firstOutlookValue(obj, 'timeZone', 'TimeZone', 'time_zone') ?? rawZone ?? fallbackZone;
+    return {
+      dateTime: deepConvert(dt, ctx),
+      timeZone: tz !== undefined ? deepConvert(tz, ctx) : 'UTC',
+    };
+  }
+  const tz = rawZone ?? fallbackZone;
+  return {
+    dateTime: deepConvert(rawDate, ctx),
+    timeZone: tz !== undefined ? deepConvert(tz, ctx) : 'UTC',
+  };
+}
+
+function outlookBoolValue(raw: unknown, ctx: Ctx): any {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'true') return true;
+    if (lower === 'false') return false;
+  }
+  return deepConvert(raw, ctx);
+}
+
+function buildOutlookCalendarCustomApiInput(
+  kind: 'create' | 'update',
+  sourceInput: Record<string, any>,
+  ctx: Ctx,
+): Record<string, any> {
+  const event: Record<string, any> = {};
+
+  const subject = firstOutlookValue(sourceInput, 'Subject', 'subject', 'Title', 'title');
+  if (subject !== undefined) event.subject = deepConvert(subject, ctx);
+
+  const rawBody = firstOutlookValue(sourceInput, ...OUTLOOK_BODY_KEYS);
+  const rawBodyType = firstOutlookValue(sourceInput, 'BodyContentType', 'body_content_type', 'ContentType', 'content_type');
+  if (rawBody !== undefined) {
+    if (typeof rawBody === 'object' && rawBody !== null && !Array.isArray(rawBody)) {
+      const content = firstOutlookValue(rawBody, 'content', 'Content', 'body', 'Body');
+      const contentType = firstOutlookValue(rawBody, 'contentType', 'ContentType') ?? rawBodyType;
+      if (content !== undefined) {
+        event.body = {
+          contentType: contentType !== undefined ? deepConvert(contentType, ctx) : 'HTML',
+          content: deepConvert(content, ctx),
+        };
+      }
+    } else {
+      event.body = {
+        contentType: rawBodyType !== undefined ? deepConvert(rawBodyType, ctx) : 'HTML',
+        content: deepConvert(rawBody, ctx),
+      };
+    }
+  }
+
+  const startTz = firstOutlookValue(sourceInput, 'StartTimeZone', 'startTimeZone', 'start_time_zone', 'TimeZone', 'timezone', 'time_zone');
+  const endTz = firstOutlookValue(sourceInput, 'EndTimeZone', 'endTimeZone', 'end_time_zone');
+  const start = buildOutlookDateTime(
+    firstOutlookValue(sourceInput, 'Start', 'start', 'start_time', 'StartDateTime', 'startDateTime'),
+    startTz,
+    undefined,
+    ctx,
+  );
+  if (start) event.start = start;
+  const end = buildOutlookDateTime(
+    firstOutlookValue(sourceInput, 'End', 'end', 'end_time', 'EndDateTime', 'endDateTime'),
+    endTz,
+    startTz,
+    ctx,
+  );
+  if (end) event.end = end;
+
+  const rawLocation = firstOutlookValue(sourceInput, 'Location', 'location');
+  if (rawLocation !== undefined) {
+    if (typeof rawLocation === 'object' && rawLocation !== null && !Array.isArray(rawLocation)) {
+      const loc: Record<string, any> = {};
+      for (const [k, v] of Object.entries(rawLocation)) {
+        if (!hasOutlookFieldValue(v)) continue;
+        loc[k === 'DisplayName' ? 'displayName' : k] = deepConvert(v, ctx);
+      }
+      if (Object.keys(loc).length) event.location = loc;
+    } else {
+      event.location = { displayName: deepConvert(rawLocation, ctx) };
+    }
+  }
+
+  const attendees: Array<Record<string, any>> = [
+    ...normalizeOutlookAttendees(firstOutlookValue(sourceInput, 'Attendees', 'attendees'), 'required', ctx),
+    ...normalizeOutlookAttendees(firstOutlookValue(sourceInput, 'RequiredAttendees', 'required_attendees'), 'required', ctx),
+    ...normalizeOutlookAttendees(firstOutlookValue(sourceInput, 'OptionalAttendees', 'optional_attendees'), 'optional', ctx),
+  ];
+  if (attendees.length) event.attendees = attendees;
+
+  const isAllDay = firstOutlookValue(sourceInput, 'IsAllDay', 'isAllDay', 'is_all_day');
+  if (isAllDay !== undefined) event.isAllDay = outlookBoolValue(isAllDay, ctx);
+  const isOnlineMeeting = firstOutlookValue(sourceInput, 'IsOnlineMeeting', 'isOnlineMeeting', 'is_online_meeting');
+  if (isOnlineMeeting !== undefined) event.isOnlineMeeting = outlookBoolValue(isOnlineMeeting, ctx);
+  const onlineMeetingProvider = firstOutlookValue(sourceInput, 'OnlineMeetingProvider', 'onlineMeetingProvider', 'online_meeting_provider');
+  if (onlineMeetingProvider !== undefined) event.onlineMeetingProvider = deepConvert(onlineMeetingProvider, ctx);
+  const importance = firstOutlookValue(sourceInput, 'Importance', 'importance');
+  if (importance !== undefined) event.importance = deepConvert(importance, ctx);
+  const showAs = firstOutlookValue(sourceInput, 'ShowAs', 'showAs', 'show_as');
+  if (showAs !== undefined) event.showAs = deepConvert(showAs, ctx);
+  const sensitivity = firstOutlookValue(sourceInput, 'Sensitivity', 'sensitivity');
+  if (sensitivity !== undefined) event.sensitivity = deepConvert(sensitivity, ctx);
+  const categories = firstOutlookValue(sourceInput, 'Categories', 'categories');
+  if (categories !== undefined) event.categories = deepConvert(categories, ctx);
+  const isReminderOn = firstOutlookValue(sourceInput, 'IsReminderOn', 'isReminderOn', 'is_reminder_on');
+  if (isReminderOn !== undefined) event.isReminderOn = outlookBoolValue(isReminderOn, ctx);
+  const reminderMinutes = firstOutlookValue(
+    sourceInput,
+    'ReminderMinutesBeforeStart',
+    'reminderMinutesBeforeStart',
+    'reminder_minutes_before_start',
+  );
+  if (reminderMinutes !== undefined) event.reminderMinutesBeforeStart = deepConvert(reminderMinutes, ctx);
+
+  let url: string | undefined;
+  if (kind === 'create') {
+    const rawCal = firstOutlookValue(sourceInput, 'Calendar', 'calendar', 'calendarId', 'calendar_id', 'CalendarId');
+    const calendarId = rawCal !== undefined ? deepConvert(rawCal, ctx) : '';
+    url = !blankProp(calendarId)
+      ? `${OUTLOOK_GRAPH_BASE}/me/calendars/${calendarId}/events`
+      : `${OUTLOOK_GRAPH_BASE}/me/events`;
+  } else {
+    const rawId = firstOutlookValue(sourceInput, 'ID', 'id', 'event_id', 'EventId', 'EventID', 'eventId');
+    const eventId = rawId !== undefined ? deepConvert(rawId, ctx) : '';
+    if (!blankProp(eventId)) {
+      url = `${OUTLOOK_GRAPH_BASE}/me/events/${eventId}`;
+    }
+  }
+
+  return {
+    method: kind === 'create' ? 'POST' : 'PATCH',
+    ...(url ? { url } : {}),
+    headers: {},
+    queryParams: {},
+    body_type: 'json',
+    body: event,
+  };
+}
+
+function isBodyDataEnvelope(value: unknown): value is { data: unknown } {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      'data' in value &&
+      Object.keys(value as Record<string, unknown>).length === 1,
+  );
+}
+
+function ensureOutlookCustomApiEnvelope(input: Record<string, any>, ctx: Ctx, freshlyBuilt: boolean): void {
+  const types = targetPropTypes(ctx, OUTLOOK_CUSTOM_API_TARGET);
+  if (freshlyBuilt) {
+    envelopeDynamicProps(input, ctx, OUTLOOK_CUSTOM_API_TARGET);
+    if (typeof input.url === 'string') input.url = { url: input.url };
+    if (input.body !== undefined && types.get('body') !== 'DYNAMIC') {
+      input.body = { data: input.body };
+    }
+  } else {
+    if (typeof input.url === 'string') input.url = { url: input.url };
+    if (input.body !== undefined && !isBodyDataEnvelope(input.body)) {
+      input.body = { data: input.body };
+    }
+  }
+  if (input.headers === undefined) input.headers = {};
+  if (input.queryParams === undefined) input.queryParams = {};
+  if (input.body !== undefined) {
+    const method = typeof input.method === 'string' ? input.method.toUpperCase() : '';
+    if (!BODYLESS_METHODS.has(method) && input.body_type === undefined) {
+      input.body_type = looksLikeJson(input.body.data) ? 'json' : 'raw';
+    }
+  }
+}
+
 function fillKnownProps(
   target: MapTarget,
   input: Record<string, any>,
@@ -4951,11 +6114,23 @@ function fillKnownProps(
     }
   }
 
-  if (target.piece === '@activepieces/piece-microsoft-outlook-calendar' && target.name === 'create_event') {
+  if (target.piece === OUTLOOK_CALENDAR_PIECE && target.name === 'create_event') {
+    if (outlookCreateEventNeedsCustomApiCall(sourceInput)) {
+      return buildOutlookCalendarCustomApiInput('create', sourceInput, ctx);
+    }
     if (blankProp(input.timezone)) {
       const zone = sourceInput.StartTimeZone ?? sourceInput.startTimeZone ?? input.StartTimeZone;
       if (!blankProp(zone)) input.timezone = zone;
     }
+  }
+
+  if (
+    target.piece === OUTLOOK_CALENDAR_PIECE &&
+    target.name === 'custom_api_call' &&
+    blankProp(sourceInput.url) &&
+    blankProp(sourceInput.method)
+  ) {
+    return buildOutlookCalendarCustomApiInput('update', sourceInput, ctx);
   }
 
   if (target.piece === PIPEFY_PIECE && target.name === 'cardExpired') {
@@ -5889,6 +7064,131 @@ function buildPipefyGraphql(
   };
 }
 
+function isDynamicFieldId(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === '=skip') return false;
+  return (
+    trimmed.includes('{{') ||
+    trimmed.includes('#{') ||
+    trimmed.includes('_dp(') ||
+    trimmed.startsWith('=')
+  );
+}
+
+function hasDynamicUpdateCardFieldId(sourceInput: Record<string, any>, input: Record<string, any>): boolean {
+  const packed =
+    input.phaseFields && typeof input.phaseFields === 'object' && !Array.isArray(input.phaseFields)
+      ? (input.phaseFields as Record<string, unknown>)
+      : undefined;
+  return (
+    isDynamicFieldId(sourceInput.field_id) ||
+    isDynamicFieldId(sourceInput.fieldId) ||
+    isDynamicFieldId(input.field_id) ||
+    isDynamicFieldId(input.fieldId) ||
+    isDynamicFieldId(packed?.field_id) ||
+    isDynamicFieldId(packed?.fieldId)
+  );
+}
+
+/**
+ * `update_card_field` com `field_id` dinâmico (pill/fórmula) usa GraphQL
+ * `updateCardField` no `custom_api_call` do Pipefy, sem exigir fase nem chave
+ * dinâmica dentro de `phaseFields`.
+ */
+function buildDynamicUpdateCardField(
+  name: string,
+  display: string,
+  sourceInput: Record<string, any>,
+  ctx: Ctx,
+): any {
+  const rawCardId =
+    sourceInput.card_id ??
+    sourceInput.cardId ??
+    sourceInput.node_ID ??
+    sourceInput.Node_Id ??
+    sourceInput.node_id ??
+    sourceInput.id;
+  const rawFieldId = sourceInput.field_id ?? sourceInput.fieldId;
+  const rawNewValue =
+    sourceInput.new_value !== undefined
+      ? sourceInput.new_value
+      : sourceInput.newValue !== undefined
+        ? sourceInput.newValue
+        : sourceInput.value;
+  const isClear =
+    rawNewValue === null ||
+    (typeof rawNewValue === 'string' && /^=\s*(?:\(\s*\)|null|\.clear|clear)\s*$/i.test(rawNewValue.trim()));
+
+  const rawPayload: Record<string, any> = {
+    card_id: rawCardId != null && rawCardId !== '=skip' ? rawCardId : '',
+    field_id: rawFieldId,
+    ...(isClear || rawNewValue === undefined || rawNewValue === '=skip' ? {} : { new_value: rawNewValue }),
+  };
+  const converted: Record<string, any> = {};
+  for (const [k, v] of Object.entries(rawPayload)) {
+    converted[k] = deepConvert(v, ctx);
+  }
+  const resolved = resolveFormulas(converted, ctx, name, rawPayload, true);
+
+  const gqlCardId = JSON.stringify(String(resolved.card_id ?? ''));
+  const gqlFieldId = JSON.stringify(String(resolved.field_id ?? ''));
+  const gqlNewValue =
+    isClear || resolved.new_value === undefined || resolved.new_value === null
+      ? 'null'
+      : JSON.stringify(resolved.new_value);
+  const query = `mutation {\n  updateCardField(input: { card_id: ${gqlCardId}, field_id: ${gqlFieldId}, new_value: ${gqlNewValue} }) { success }\n}`;
+
+  ctx.piecesUsed.add(PIPEFY_PIECE);
+  const input: Record<string, any> = {
+    method: 'POST',
+    url: { url: PIPEFY_GRAPHQL_URL },
+    headers: {},
+    queryParams: {},
+    body_type: 'json',
+    body: { data: { query } },
+  };
+  const missing = missingRequiredProps(ctx, PIPEFY_GRAPHQL_TARGET, input);
+  if (missing.length) {
+    ctx.todos.push(`PROPS (${name}): preencher obrigatorias ausentes: ${missing.join(', ')}.`);
+    ctx.diagnostics.push({
+      category: 'MISSING_PROPERTY',
+      reason: 'MISSING_REQUIRED_PROPERTY',
+      action: 'CHECK_DOCUMENTATION',
+      stepName: name,
+      count: missing.length,
+    });
+  }
+  const unresolved: string[] = [];
+  collectTodoMarkers(input, '', unresolved);
+  if (unresolved.length) {
+    const formulas: string[] = [];
+    collectFormulas(sourceInput, '', formulas);
+    if (formulas.length) {
+      ctx.todos.push(
+        `FORMULA (${name}): traduzir formula Workato sem equivalente em template AP: ${formulas.join(', ')}.`,
+      );
+    }
+    ctx.todos.push(`PILL (${name}): ${unresolved.length} referencia(s) nao resolvida(s) — revisar.`);
+  }
+  return {
+    name,
+    skip: false,
+    type: 'PIECE',
+    valid: missing.length === 0 && unresolved.length === 0,
+    settings: {
+      input,
+      pieceName: PIPEFY_PIECE,
+      actionName: 'custom_api_call',
+      pieceVersion: pieceVersion(ctx, PIPEFY_PIECE),
+      propertySettings: pipefyPropertySettings(input, undefined),
+      errorHandlingOptions: { retryOnFailure: { value: true }, continueOnFailure: { value: false } },
+    },
+    displayName: display,
+    lastUpdatedDate: NOW,
+  };
+}
+
 const DATA_MAPPER_PIECE = '@activepieces/piece-data-mapper';
 
 /**
@@ -6212,6 +7512,13 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
   // criava um step CODE orfao. Nos outros passos a formula espera os fill*:
   // headers, searchValue e props copiadas entram no mesmo step CODE.
   let input = shaped ?? convInput(sourceInput, entry, ctx);
+  if (
+    t.piece === PIPEFY_PIECE &&
+    (collapseOpKey(opKey) === 'pipefy/update_card_field' || opKey.endsWith('/update_card_field')) &&
+    hasDynamicUpdateCardFieldId(sourceInput, input)
+  ) {
+    return buildDynamicUpdateCardField(name, display, sourceInput, ctx);
+  }
   const omie = fillOmieHttp(opKey, t, input, sourceInput, ctx, name);
   if (omie) input = omie;
   if (t.piece === PIPEFY_PIECE) {
@@ -6354,6 +7661,18 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
       displayName: step.name || display,
       lastUpdatedDate: NOW,
     };
+  }
+  const outlookPromoted =
+    t.piece === OUTLOOK_CALENDAR_PIECE &&
+    t.name === 'create_event' &&
+    outlookCreateEventNeedsCustomApiCall(sourceInput);
+  if (outlookPromoted) {
+    t = OUTLOOK_CUSTOM_API_TARGET;
+  }
+  if (t.piece === OUTLOOK_CALENDAR_PIECE && t.name === 'custom_api_call') {
+    const freshlyBuilt =
+      outlookPromoted || (blankProp(sourceInput.url) && blankProp(sourceInput.method));
+    ensureOutlookCustomApiEnvelope(input, ctx, freshlyBuilt);
   }
   if (t.piece === PIPEFY_PIECE && t.name === 'updateCard' && phaseFieldsBlank(input.phaseFields)) {
     const original = JSON.stringify(step.input ?? {}, null, 2);
@@ -6534,7 +7853,11 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
       actionName: t.name,
       pieceVersion: pieceVersion(ctx, t.piece),
       propertySettings:
-        t.piece === PIPEFY_PIECE ? pipefyPropertySettings(input, step.inputFields) : settingsFor(t.piece, t.name, input),
+        t.piece === PIPEFY_PIECE
+          ? pipefyPropertySettings(input, step.inputFields)
+          : t.piece === TEAMS_PIECE
+            ? teamsPropertySettings(ctx, t.name, input)
+            : settingsFor(t.piece, t.name, input),
       errorHandlingOptions: pipefyStep
         ? { retryOnFailure: { value: true }, continueOnFailure: { value: false } }
         : ERR(),
@@ -6784,6 +8107,30 @@ function buildRouter(step: ParsedStep, ctx: Ctx): any {
     );
   }
 
+  const parentGet = ctx.storeGetCache;
+  const parentRecent = ctx.storeRecentValue;
+  const writtenInRouter = new Set<string>();
+  const buildBranch = (branchChildren: ParsedStep[]) => {
+    ctx.storeGetCache = new Map(parentGet);
+    ctx.storeRecentValue = new Map(parentRecent);
+    ctx.storeWriteTrackers.push(writtenInRouter);
+    try {
+      return buildChain(branchChildren, ctx) ?? null;
+    } finally {
+      ctx.storeWriteTrackers.pop();
+      ctx.storeGetCache = parentGet;
+      ctx.storeRecentValue = parentRecent;
+    }
+  };
+  const routerChildren = [
+    ...branches.map((branch) => buildBranch(branch.children)),
+    buildBranch(elseChildren),
+  ];
+  for (const key of writtenInRouter) {
+    ctx.storeGetCache.delete(key);
+    ctx.storeRecentValue.delete(key);
+  }
+
   return {
     name,
     skip: false,
@@ -6800,10 +8147,7 @@ function buildRouter(step: ParsedStep, ctx: Ctx): any {
       ],
       executionType: 'EXECUTE_FIRST_MATCH',
     },
-    children: [
-      ...branches.map((branch) => buildChain(branch.children, ctx) ?? null),
-      buildChain(elseChildren, ctx) ?? null,
-    ],
+    children: routerChildren,
     displayName: step.comment || 'Condicao',
     lastUpdatedDate: NOW,
   };
@@ -6820,10 +8164,13 @@ function buildLoop(step: ParsedStep, ctx: Ctx): any {
   const name = step.apName || nextName(ctx, 'loop');
   // A colecao e avaliada no escopo de FORA: o source de um loop aninhado
   // referencia o item do loop externo, nao o proprio.
-  let items = step.source
-    ? resolveFormulas(pills(step.source, ctx), ctx, name)
-    : '{{TODO_lista}}';
-  const listDecl = listDeclFromSource(step.source, ctx);
+  const directVar = directForeachVarSource(step.source, ctx);
+  let items = directVar
+    ? directVar.expr
+    : step.source
+      ? resolveFormulas(pills(step.source, ctx), ctx, name)
+      : '{{TODO_lista}}';
+  const listDecl = directVar ? undefined : listDeclFromSource(step.source, ctx);
   if (listDecl && !items.includes('TODO')) {
     const parsed = nextName(ctx, 'var_list');
     const code = codeStep(parsed, `Ler lista "${listDecl.label}"`, { list: items }, listReadCode(), true);
@@ -6845,7 +8192,7 @@ function buildLoop(step: ParsedStep, ctx: Ctx): any {
   }
 
   ctx.loopScope.push({ collection: items, item: `${name}.item` });
-  const firstLoopAction = buildChain(step.children, ctx);
+  const firstLoopAction = withStoreScope(ctx, false, () => buildChain(step.children, ctx));
   ctx.loopScope.pop();
 
   return {
@@ -7029,9 +8376,10 @@ function bodyIndexesList(step: ParsedStep, listJson: string): boolean {
 
 function buildIndexedListRepeat(step: ParsedStep, ctx: Ctx, name: string, listJson: string): any {
   const listRaw = `#{_dp('${listJson}')}`;
-  const collection = pills(listRaw, ctx);
-  let items = resolveFormulas(collection, ctx, name);
-  const listDecl = listDeclFromSource(listRaw, ctx);
+  const directVar = directForeachVarSource(listRaw, ctx);
+  const collection = directVar ? directVar.expr : pills(listRaw, ctx);
+  let items = directVar ? directVar.expr : resolveFormulas(collection, ctx, name);
+  const listDecl = directVar ? undefined : listDeclFromSource(listRaw, ctx);
   if (listDecl && !items.includes('TODO')) {
     const parsed = nextName(ctx, 'var_list');
     const code = codeStep(parsed, `Ler lista "${listDecl.label}"`, { list: items }, listReadCode(), true);
@@ -7043,7 +8391,7 @@ function buildIndexedListRepeat(step: ParsedStep, ctx: Ctx, name: string, listJs
   }
 
   ctx.loopScope.push({ collection, item: `${name}['item']` });
-  const firstLoopAction = buildChain(step.children, ctx);
+  const firstLoopAction = withStoreScope(ctx, false, () => buildChain(step.children, ctx));
   ctx.loopScope.pop();
 
   return {
@@ -7242,7 +8590,7 @@ function loopOverTurnCount(
     valid: true,
     settings: { items: `{{${codeName}}}` },
     displayName: step.comment || 'Para cada volta',
-    firstLoopAction: buildChain(step.children, ctx),
+    firstLoopAction: withStoreScope(ctx, false, () => buildChain(step.children, ctx)),
     lastUpdatedDate: NOW,
   };
   rebaseRepeatIndex(code.nextAction.firstLoopAction, name);
@@ -7366,35 +8714,37 @@ function buildStatusPoll(step: ParsedStep, ctx: Ctx, name: string, exit: ParsedS
     true,
   );
   const mark = ctx.pendingCode.length;
-  const firstLoopAction = withOverlay(ctx, variableOverlay(exit, ctx), () => {
-    const built = buildConditionGroups(asConditionsInput(exit.input), ctx);
-    const groups = resolveFormulas(built.groups, ctx, name) as any[][];
-    const body = buildChain(
-      step.children.filter((child) => child.keyword !== 'while_condition'),
-      ctx,
-    );
-    const router = {
-      name: nextName(ctx, 'router'),
-      skip: false,
-      type: 'ROUTER',
-      valid: !built.review && !hasTodoMarker(groups),
-      settings: {
-        branches: [
-          {
-            branchName: 'Ainda nao pronto',
-            branchType: 'CONDITION' as const,
-            conditions: groups,
-          },
-          { branchName: 'Pronto', branchType: 'FALLBACK' as const },
-        ],
-        executionType: 'EXECUTE_FIRST_MATCH',
-      },
-      children: [body ?? null, null],
-      displayName: exit.comment || 'Enquanto o status nao contem done',
-      lastUpdatedDate: NOW,
-    };
-    return prependPendingCode(router, ctx, mark);
-  });
+  const firstLoopAction = withStoreScope(ctx, false, () =>
+    withOverlay(ctx, variableOverlay(exit, ctx), () => {
+      const built = buildConditionGroups(asConditionsInput(exit.input), ctx);
+      const groups = resolveFormulas(built.groups, ctx, name) as any[][];
+      const body = buildChain(
+        step.children.filter((child) => child.keyword !== 'while_condition'),
+        ctx,
+      );
+      const router = {
+        name: nextName(ctx, 'router'),
+        skip: false,
+        type: 'ROUTER',
+        valid: !built.review && !hasTodoMarker(groups),
+        settings: {
+          branches: [
+            {
+              branchName: 'Ainda nao pronto',
+              branchType: 'CONDITION' as const,
+              conditions: groups,
+            },
+            { branchName: 'Pronto', branchType: 'FALLBACK' as const },
+          ],
+          executionType: 'EXECUTE_FIRST_MATCH',
+        },
+        children: [body ?? null, null],
+        displayName: exit.comment || 'Enquanto o status nao contem done',
+        lastUpdatedDate: NOW,
+      };
+      return prependPendingCode(router, ctx, mark);
+    }),
+  );
   code.nextAction = {
     name,
     skip: false,
@@ -8120,11 +9470,12 @@ function buildTry(step: ParsedStep, ctx: Ctx): any | null {
   const catchNode = step.children.find((c) => c.keyword === 'catch');
   const handlers = (catchNode?.children ?? []).filter((c) => c.keyword !== 'catch');
   const activeHandlers = handlers.filter((handler) => handler.skip !== true);
+  const tryChildren = step.children.filter((c) => c.keyword !== 'catch');
+  const isolateTry = activeHandlers.length > 0 && !isStopOnlyCatch(activeHandlers);
 
-  const first = buildChain(
-    step.children.filter((c) => c.keyword !== 'catch'),
-    ctx,
-  );
+  const first = isolateTry
+    ? withStoreScope(ctx, true, () => buildChain(tryChildren, ctx))
+    : buildChain(tryChildren, ctx);
 
   const retry = catchRetries(catchNode);
   if (isStopOnlyCatch(activeHandlers)) {
@@ -8145,7 +9496,7 @@ function buildTry(step: ParsedStep, ctx: Ctx): any | null {
     return head ?? router;
   }
 
-  const handlerHead = buildChain(activeHandlers, ctx);
+  const handlerHead = withStoreScope(ctx, false, () => buildChain(activeHandlers, ctx));
   if (!handlerHead) {
     const failure = omittedCatchFailure(activeHandlers, ctx);
     if (failure && first) attachCatchFailure(first, failure);
@@ -8309,7 +9660,7 @@ function buildTrigger(root: ParsedStep, ctx: Ctx): any {
   const hoistedFieldIds = entry?.target?.name === 'cardFieldUpdated' ? hoistCardFieldIdFilter(root) : [];
   let nextAction = gateOnTriggerFilter(root, buildChain(root.children, ctx), ctx);
   if (collapseOpKey(opKey) === 'teams/bot_command' && entry?.target?.name === 'catch_webhook') {
-    nextAction = wrapTeamsBotReply(nextAction, ctx);
+    nextAction = wrapTeamsBotReply(nextAction, ctx, root);
   }
 
   if (entry?.target?.kind === 'trigger') {
@@ -8572,7 +9923,7 @@ function dpPayload(fragment: string): any | null {
   }
 }
 
-/** `size` que é só `<array>.length`. Lista sem itens, usada como índice. */
+/** `size` que é `<array>.length` / `.size` / `.count` ou pill com `path_element_type: 'size'`. */
 function sizedArrayLength(input: Record<string, any>): { raw: string; dp: any } | null {
   const keys = Object.keys(input).filter((key) => {
     const value = input[key];
@@ -8580,11 +9931,23 @@ function sizedArrayLength(input: Record<string, any>): { raw: string; dp: any } 
   });
   if (keys.length !== 1 || keys[0] !== 'size') return null;
   const raw = String(input.size).trim().replace(/^=\s*/, '');
-  const match = raw.match(/^(?:#\{)?_dp\('((?:\\'|[^'])*)'\)\}?\.length$/);
-  if (!match) return null;
-  const dp = dpPayload(match[1]!);
-  if (!dp || !Array.isArray(dp.path)) return null;
-  return { raw: match[1]!, dp };
+  const methodMatch = raw.match(/^(?:#\{)?_dp\('((?:\\'|[^'])*)'\)\}?\.(?:length|size|count)(?:\(\))?$/);
+  if (methodMatch) {
+    const dp = dpPayload(methodMatch[1]!);
+    if (!dp || !Array.isArray(dp.path)) return null;
+    return { raw: methodMatch[1]!, dp };
+  }
+  const sizePillMatch = raw.match(/^(?:#\{)?_dp\('((?:\\'|[^'])*)'\)\}?$/);
+  if (sizePillMatch) {
+    const dp = dpPayload(sizePillMatch[1]!);
+    if (!dp || !Array.isArray(dp.path) || !dp.path.length) return null;
+    const last = dp.path[dp.path.length - 1];
+    if (last && typeof last === 'object' && last.path_element_type === 'size') {
+      const arrayDp = { ...dp, path: dp.path.slice(0, -1) };
+      return { raw: JSON.stringify(arrayDp), dp: arrayDp };
+    }
+  }
+  return null;
 }
 
 function sameDataPill(left: any, right: any): boolean {
@@ -9056,6 +10419,9 @@ export function buildFlow(recipe: ParsedRecipe, merged: Record<string, MapEntry>
     takenNames: new Set(['job_now', 'job_run', 'agenda_semana', 'agenda_quinzena']),
     pendingCode: [],
     vars: indexVariables(recipe.root),
+    storeGetCache: new Map(),
+    storeRecentValue: new Map(),
+    storeWriteTrackers: [],
     subflowResultLabels: new Map(),
     phasesByPipe: recipe.phasesByPipe ?? [],
     connectionsByProvider: recipe.connectionsByProvider ?? {},
@@ -9762,35 +11128,37 @@ function buildConditionalRepeat(step: ParsedStep, ctx: Ctx, name: string, exit: 
     true,
   );
   const mark = ctx.pendingCode.length;
-  const firstLoopAction = withOverlay(ctx, variableOverlay(exit, ctx), () => {
-    const built = buildConditionGroups(asConditionsInput(exit.input), ctx);
-    const groups = resolveFormulas(built.groups, ctx, name) as any[][];
-    const body = buildChain(
-      step.children.filter((child) => child.keyword !== 'while_condition'),
-      ctx,
-    );
-    const router = {
-      name: nextName(ctx, 'router'),
-      skip: false,
-      type: 'ROUTER',
-      valid: !built.review && !hasTodoMarker(groups),
-      settings: {
-        branches: [
-          {
-            branchName: 'Condicao ainda vale',
-            branchType: 'CONDITION' as const,
-            conditions: groups,
-          },
-          { branchName: 'Parar', branchType: 'FALLBACK' as const },
-        ],
-        executionType: 'EXECUTE_FIRST_MATCH',
-      },
-      children: [body ?? null, null],
-      displayName: exit.comment || 'Enquanto a condicao vale',
-      lastUpdatedDate: NOW,
-    };
-    return prependPendingCode(router, ctx, mark);
-  });
+  const firstLoopAction = withStoreScope(ctx, false, () =>
+    withOverlay(ctx, variableOverlay(exit, ctx), () => {
+      const built = buildConditionGroups(asConditionsInput(exit.input), ctx);
+      const groups = resolveFormulas(built.groups, ctx, name) as any[][];
+      const body = buildChain(
+        step.children.filter((child) => child.keyword !== 'while_condition'),
+        ctx,
+      );
+      const router = {
+        name: nextName(ctx, 'router'),
+        skip: false,
+        type: 'ROUTER',
+        valid: !built.review && !hasTodoMarker(groups),
+        settings: {
+          branches: [
+            {
+              branchName: 'Condicao ainda vale',
+              branchType: 'CONDITION' as const,
+              conditions: groups,
+            },
+            { branchName: 'Parar', branchType: 'FALLBACK' as const },
+          ],
+          executionType: 'EXECUTE_FIRST_MATCH',
+        },
+        children: [body ?? null, null],
+        displayName: exit.comment || 'Enquanto a condicao vale',
+        lastUpdatedDate: NOW,
+      };
+      return prependPendingCode(router, ctx, mark);
+    }),
+  );
   code.nextAction = {
     name,
     skip: false,

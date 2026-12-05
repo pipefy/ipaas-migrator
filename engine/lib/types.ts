@@ -102,6 +102,7 @@ export interface WorkatoInputField {
   name: string;
   label?: string;
   controlType?: string;
+  type?: string;
   optional?: boolean;
 }
 

@@ -401,9 +401,46 @@ export function replaceGraphqlQuery(input: Record<string, any>, query: string): 
 
 const DYNAMIC_FIELD_PROPS = ['phaseFields', 'startFormFields'] as const;
 
-function fieldPropertyType(controlType: string | undefined): string {
-  const control = (controlType ?? '').toLowerCase();
-  if (control === 'text-area' || control === 'text_area') return 'LONG_TEXT';
+const SINGLE_SELECT_CONTROLS = new Set([
+  'select',
+  'radio',
+  'radio_vertical',
+  'radio_horizontal',
+  'dropdown',
+  'static_dropdown',
+]);
+
+const MULTI_SELECT_CONTROLS = new Set([
+  'multiselect',
+  'multi_select',
+  'multi-select',
+  'checklist',
+  'checklist_vertical',
+  'checklist_horizontal',
+  'static_multi_select_dropdown',
+  'assignee_select',
+  'label_select',
+]);
+
+const DROPDOWN_SCHEMA_TYPES = new Set(['STATIC_DROPDOWN', 'STATIC_MULTI_SELECT_DROPDOWN']);
+
+function fieldPropertyType(
+  controlType: string | undefined,
+  fieldType?: string,
+  fieldValue?: unknown,
+): string {
+  const control = (controlType ?? '').trim().toLowerCase();
+  const declaredType = (fieldType ?? '').trim().toLowerCase();
+  if (MULTI_SELECT_CONTROLS.has(control)) return 'STATIC_MULTI_SELECT_DROPDOWN';
+  if (SINGLE_SELECT_CONTROLS.has(control)) {
+    return declaredType === 'array' || Array.isArray(fieldValue)
+      ? 'STATIC_MULTI_SELECT_DROPDOWN'
+      : 'STATIC_DROPDOWN';
+  }
+  if (!control && (declaredType === 'array' || Array.isArray(fieldValue))) {
+    return 'STATIC_MULTI_SELECT_DROPDOWN';
+  }
+  if (control === 'text-area' || control === 'text_area' || control === 'textarea') return 'LONG_TEXT';
   if (control === 'number' || control === 'integer') return 'NUMBER';
   if (control === 'checkbox') return 'CHECKBOX';
   return 'SHORT_TEXT';
@@ -412,10 +449,12 @@ function fieldPropertyType(controlType: string | undefined): string {
 /**
  * O canvas só desenha phaseFields/startFormFields se o schema estiver em
  * propertySettings. A chave é o id do campo no Pipefy (o slug, ex. request_identifier).
+ * Campos de seleção múltipla levam `propertySettings.<campo> = { type: 'DYNAMIC' }` no nível
+ * raiz (ao lado de phaseFields/startFormFields), mantendo `phaseFields.type = 'MANUAL'`.
  */
 export function pipefyPropertySettings(
   input: Record<string, any>,
-  fields: { name: string; label?: string; controlType?: string; optional?: boolean }[] | undefined,
+  fields: { name: string; label?: string; controlType?: string; type?: string; optional?: boolean }[] | undefined,
 ): Record<string, any> {
   const settings: Record<string, any> = {};
   for (const key of Object.keys(input)) settings[key] = { type: 'MANUAL' };
@@ -425,17 +464,19 @@ export function pipefyPropertySettings(
     const schema: Record<string, unknown> = {};
     for (const fieldKey of Object.keys(value)) {
       const def = fields?.find((field) => field.name === fieldKey);
+      const propType = fieldPropertyType(def?.controlType, def?.type, value[fieldKey]);
       schema[fieldKey] = {
         displayName: def?.label?.trim() || fieldKey,
         required: def?.optional === false,
-        type: fieldPropertyType(def?.controlType),
+        type: propType,
+        ...(DROPDOWN_SCHEMA_TYPES.has(propType) ? { options: { options: [], disabled: false } } : {}),
       };
+      if (propType === 'STATIC_MULTI_SELECT_DROPDOWN' && !(fieldKey in settings)) {
+        settings[fieldKey] = { type: 'DYNAMIC' };
+      }
     }
     if (Object.keys(schema).length) {
-      const dynamic = Object.values(value).some(
-        (item) => typeof item === 'string' && (item.includes('{{') || item.includes('#{')),
-      );
-      settings[prop] = { type: dynamic ? 'DYNAMIC' : 'MANUAL', schema };
+      settings[prop] = { type: 'MANUAL', schema };
     }
   }
   return settings;

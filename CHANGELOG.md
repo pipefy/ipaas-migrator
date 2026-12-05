@@ -6,12 +6,23 @@ Há dois arquivos no histórico. O kit sem navegador saiu de linha em 23 set 202
 
 | Kit | Versão atual | Arquivo |
 | --- | --- | --- |
-| Com navegador (vigente) | 0.7.25 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
+| Com navegador (vigente) | 0.7.26 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
 | Sem navegador | descontinuado (0.4.3) | não empacota mais |
 
 O Cloud Agent e as skills do pipe interno têm outro histórico, no repositório: `docs/CHANGELOG.md`.
 
 Cada bloco abaixo descreve o tarball daquela data. O motor dentro do pacote é a foto do repositório na hora do `npm run pack-cliente`. O kit vigente para quem migra é o `main` de [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator).
+
+## 0.7.26 — 4 dez 2026
+
+Ajustes de fidelidade no motor e no verificador para Pipefy (`updateCard`, `createCard`, `update_card_field` dinâmico), Outlook Calendar, Teams/Webhook, variáveis no Storage, loops, `.strip` inline e routers com `if`s dependentes.
+
+- `updateCard` e `createCard` mantêm `phaseFields`/`startFormFields` com o schema real e `DYNAMIC` apenas nos campos multi-select; `update_card_field` com `field_id` dinâmico sai em GraphQL.
+- `outlook/update_event` e `outlook/create_event` passam a usar `custom_api_call` no Microsoft Graph.
+- Teams mantém `members` como string única com `DYNAMIC`, chamadas Graph `GET` usam `body_type: 'none'`, e `webhook/return_response` usa a ação nativa do HTTP.
+- `store/get` (`var_get_*`) é reaproveitado no mesmo escopo linear, `foreach` usa o array direto, `.strip` vira `trim` inline, `fields.assignee.value` resolve para `report_value` e o índice de `repeat` respeita a base 0.
+- `if`s irmãos com dependência de leitura/escrita ficam em routers sequenciais (`EXECUTE_FIRST_MATCH`) e o verificador percorre `continueOnFailureBranches`.
+- `migrador-workato-cliente-navegador-0.7.26.tgz`
 
 ## 0.7.25 — 30 nov 2026
 

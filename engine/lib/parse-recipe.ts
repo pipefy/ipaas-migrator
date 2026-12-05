@@ -14,20 +14,27 @@ function walkStrings(node: any, visit: (s: string) => void): void {
 function inputFieldsOf(raw: unknown): WorkatoInputField[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const fields: WorkatoInputField[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const name = (item as { name?: unknown }).name;
-    if (typeof name !== 'string' || !name) continue;
-    const label = (item as { label?: unknown }).label;
-    const control = (item as { control_type?: unknown }).control_type;
-    const optional = (item as { optional?: unknown }).optional;
-    fields.push({
-      name,
-      ...(typeof label === 'string' ? { label } : {}),
-      ...(typeof control === 'string' ? { controlType: control } : {}),
-      ...(typeof optional === 'boolean' ? { optional } : {}),
-    });
-  }
+  const visit = (items: unknown[]) => {
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      if (Array.isArray(obj.properties)) visit(obj.properties);
+      const name = obj.name;
+      if (typeof name !== 'string' || !name) continue;
+      const label = obj.label;
+      const control = obj.control_type;
+      const type = obj.type;
+      const optional = obj.optional;
+      fields.push({
+        name,
+        ...(typeof label === 'string' ? { label } : {}),
+        ...(typeof control === 'string' ? { controlType: control } : {}),
+        ...(typeof type === 'string' ? { type } : {}),
+        ...(typeof optional === 'boolean' ? { optional } : {}),
+      });
+    }
+  };
+  visit(raw);
   return fields.length ? fields : undefined;
 }
 
