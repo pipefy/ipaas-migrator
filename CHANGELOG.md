@@ -6,12 +6,19 @@ Há dois arquivos no histórico. O kit sem navegador saiu de linha em 23 set 202
 
 | Kit | Versão atual | Arquivo |
 | --- | --- | --- |
-| Com navegador (vigente) | 0.7.27 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
+| Com navegador (vigente) | 0.7.28 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
 | Sem navegador | descontinuado (0.4.3) | não empacota mais |
 
 O Cloud Agent e as skills do pipe interno têm outro histórico, no repositório: `docs/CHANGELOG.md`.
 
 Cada bloco abaixo descreve o tarball daquela data. O motor dentro do pacote é a foto do repositório na hora do `npm run pack-cliente`. O kit vigente para quem migra é o `main` de [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator).
+
+## 0.7.28 — 14 dez 2026
+
+O smoke no Windows sobe o motor. Antes o script executava `node_modules/.bin/tsx`, um shim com shebang que o Windows não roda.
+
+- O smoke e a tradução chamam `node node_modules/tsx/dist/cli.mjs`.
+- `migrador-workato-cliente-navegador-0.7.28.tgz`
 
 ## 0.7.27 — 14 dez 2026
 

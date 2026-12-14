@@ -14,6 +14,7 @@ import { writeMermaidPng } from './lib/mermaid-png.mjs';
 import { slugify } from './lib/slug.mjs';
 import { inspectFlowGraph } from './lib/flow-graph-guard.mjs';
 import { deliverSilentTranslationLog } from './lib/cliente-log.mjs';
+import { tsxSpawn } from './lib/tsx-cli.mjs';
 
 function configuracaoDe(bound) {
   if (!bound?.ready || bound.missing?.length) return 'incompleta';
@@ -63,14 +64,14 @@ async function main() {
   const hasTable = lookupTables.length > 0;
 
   mkdirSync(outDir, { recursive: true });
-  const tsx = resolve(root, 'node_modules/.bin/tsx');
   const engine = resolve(root, 'engine/run.ts');
-  if (!existsSync(tsx)) {
+  const tsx = tsxSpawn(root, [engine, recipePath]);
+  if (tsx.missing) {
     console.log(JSON.stringify({ ok: false, reason: 'tsx_missing', hint: 'npm ci' }));
     process.exit(2);
   }
 
-  const ran = spawnSync(tsx, [engine, recipePath], {
+  const ran = spawnSync(tsx.command, tsx.args, {
     cwd: root,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
@@ -82,6 +83,7 @@ async function main() {
         ok: false,
         reason: 'engine_failed',
         status: ran.status,
+        error: ran.error ? String(ran.error.message) : null,
         stderr: String(ran.stderr ?? '').slice(0, 400),
       }),
     );
