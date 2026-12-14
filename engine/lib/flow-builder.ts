@@ -315,6 +315,11 @@ function bindAs(ctx: Ctx, as: string | undefined, name: string, step: ParsedStep
     ctx.asToName.set(as, { name, outputRoot: pipefyOutputRoot(PIPEFY_GRAPHQL_TARGET.name) });
     return;
   }
+  // O HTTP da Workato chama o payload de `response`. O send_request devolve em `body`.
+  if (target?.piece === '@activepieces/piece-http' && target.name === 'send_request') {
+    ctx.asToName.set(as, { name, headAlias: { from: 'response', to: 'body' } });
+    return;
+  }
   // O `output` do path Workato e o hash devolvido pelo codigo; no Code do iPaaS o retorno e o
   // proprio step, e o import v20 insere `['output']`. So o primeiro `output` sai.
   if (opKey && CODE_OUTPUT_OPS.has(collapsed ?? '') && lookupMap(ctx.merged, opKey)?.builtin === 'code') {
