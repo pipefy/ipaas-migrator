@@ -778,6 +778,13 @@ const HELPERS: Record<string, string> = {
     dd = end ? 31 : 1;
   } else if (part === 'month') {
     dd = end ? new Date(Date.UTC(y, m, 0)).getUTCDate() : 1;
+  } else if (part === 'week') {
+    const wday = datePart(tagged, 'wday');
+    const shift = end ? (wday === 0 ? 0 : 7 - wday) : -(wday === 0 ? 6 : wday - 1);
+    const shifted = new Date(Date.UTC(y, m - 1, d) + shift * 86400000);
+    yy = shifted.getUTCFullYear();
+    mm = shifted.getUTCMonth() + 1;
+    dd = shifted.getUTCDate();
   }
   if (part === 'hour') {
     const bits = new Intl.DateTimeFormat('en-US', { timeZone: tagged.tz || 'UTC', hourCycle: 'h23', hour: '2-digit' }).formatToParts(new Date(tagged.ms));
@@ -1731,6 +1738,7 @@ const NULLARY: Record<string, (target: string, s: State) => string> = {
   beginning_of_day: (t, s) => (useHelper(s, 'boundOf'), `boundOf(${t}, 'day', false)`),
   beginning_of_hour: (t, s) => (useHelper(s, 'boundOf'), `boundOf(${t}, 'hour', false)`),
   beginning_of_month: (t, s) => (useHelper(s, 'boundOf'), `boundOf(${t}, 'month', false)`),
+  beginning_of_week: (t, s) => (useHelper(s, 'boundOf'), `boundOf(${t}, 'week', false)`),
   beginning_of_year: (t, s) => (useHelper(s, 'boundOf'), `boundOf(${t}, 'year', false)`),
   end_of_day: (t, s) => (useHelper(s, 'boundOf'), `boundOf(${t}, 'day', true)`),
   end_of_month: (t, s) => (useHelper(s, 'boundOf'), `boundOf(${t}, 'month', true)`),
