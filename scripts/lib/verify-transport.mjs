@@ -998,14 +998,17 @@ function matchesMapped(step, entry) {
   return opNameOf(step) === target.name;
 }
 
-/** O conector GraphQL sai no custom_api_call do Pipefy, na conexão que a receita já usa. */
+/** O conector GraphQL/HTTP apontando para GraphQL Pipefy sai no custom_api_call do Pipefy. */
 function matchesPipefyGraphql(step, entry) {
   const target = entry?.target;
-  if (target?.piece !== '@activepieces/piece-graphql' || target?.name !== 'send_request') return false;
+  const isGraphqlOrHttp =
+    (target?.piece === '@activepieces/piece-graphql' || target?.piece === '@activepieces/piece-http') &&
+    target?.name === 'send_request';
+  if (!isGraphqlOrHttp) return false;
   if (pieceNameOf(step) !== '@activepieces/piece-pipefy' || opNameOf(step) !== 'custom_api_call') return false;
   const url = step.settings?.input?.url;
   const href = typeof url === 'string' ? url : url?.url;
-  return href === 'https://api.pipefy.com/graphql';
+  return typeof href === 'string' && /pipefy\.com\/graphql/i.test(href);
 }
 
 function matchesLookupFind(step, action) {
@@ -1148,6 +1151,20 @@ function matchesMaterializedVariable(step, action) {
   if (name === 'insert_to_list_batch') return got.op === 'insert_batch';
   if (name === 'clear_list') return got.op === 'clear';
   return false;
+}
+
+const VAR_RESERVED_KEYS = new Set(['name', 'input_mode', 'location', 'list_item', 'list_items']);
+
+/** Update só com metadados ou `=skip`, sem nenhum campo escrito. */
+function scalarUpdateIsEmpty(action) {
+  if (
+    action?.opKey !== 'workato_variable/update_variables' &&
+    action?.opKey !== 'workato_variable/update_variable'
+  ) {
+    return false;
+  }
+  const input = action.input ?? {};
+  return !Object.entries(input).some(([k, v]) => !VAR_RESERVED_KEYS.has(k) && v !== '=skip');
 }
 
 /** Declare só com schema, sem `data`. Não vira `put` e não consome o update. */
@@ -1348,6 +1365,7 @@ export function findMissingActions(workatoActions, steps, operations, notes = []
     (action) =>
       action.keyword !== 'trigger' &&
       !scalarDeclareIsEmpty(action) &&
+      !scalarUpdateIsEmpty(action) &&
       !isEmptyListDeclare(action) &&
       !updateCardWritesNoField(action),
   );

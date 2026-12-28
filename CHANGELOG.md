@@ -6,12 +6,22 @@ Há dois arquivos no histórico. O kit sem navegador saiu de linha em 23 set 202
 
 | Kit | Versão atual | Arquivo |
 | --- | --- | --- |
-| Com navegador (vigente) | 0.7.29 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
+| Com navegador (vigente) | 0.7.30 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
 | Sem navegador | descontinuado (0.4.3) | não empacota mais |
 
 O Cloud Agent e as skills do pipe interno têm outro histórico, no repositório: `docs/CHANGELOG.md`.
 
 Cada bloco abaixo descreve o tarball daquela data. O motor dentro do pacote é a foto do repositório na hora do `npm run pack-cliente`. O kit vigente para quem migra é o `main` de [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator).
+
+## 0.7.30 — 28 dez 2026
+
+Correções no motor e no verificador para `card_late`, `custom_api_call` Pipefy, routers, Google Chat, Pipedrive e Google Sheets.
+
+- Pipefy: `card_late` passa a mapear `organizationId`, `pipeId` e `phaseId`; `custom_api_call` emite a URL em `{ "url": "..." }` (`DYNAMIC`).
+- Routers: nomes de ramificação não vazam `_dp(`, e condições com fórmula constante numérica saem como string para manter o router válido após o import.
+- Google Chat (`send_message` → `sendAMessage`), Pipedrive (`create_deal`, `update_deal`, `create_note`, `get_object`, `dealId`/`personId`) e Google Sheets (`insert-multiple-rows` com `input_type`/`headerRow` e separação de `driveId/spreadsheetId`).
+- Verificador ao vivo preserva `notes`, reconhece `rest/make_request_v2` promovido para `pipefy/custom_api_call` e ignora `update_variables` vazio.
+- `migrador-workato-cliente-navegador-0.7.30.tgz`
 
 ## 0.7.29 — 15 dez 2026
 

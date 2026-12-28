@@ -980,9 +980,32 @@ function branchValueLabel(step: ParsedStep): string {
   const list = Array.isArray(raw) ? raw : [];
   for (const item of list) {
     const rhs = item?.rhs;
-    if (typeof rhs === 'string' && rhs.trim() && !rhs.includes('{{') && !rhs.startsWith('=')) return rhs.trim();
+    if (
+      typeof rhs === 'string' &&
+      rhs.trim() &&
+      !rhs.includes('{{') &&
+      !rhs.includes('_dp(') &&
+      !rhs.includes("_('") &&
+      !rhs.includes('_("') &&
+      !rhs.startsWith('=')
+    ) {
+      return rhs.trim();
+    }
   }
   return step.comment || 'Se verdadeiro';
+}
+
+/** O schema de Router no Activepieces exige firstValue/secondValue como string. */
+function stringifyConditionGroups(groups: any[][]): any[][] {
+  return groups.map((group) =>
+    group.map((cell) => {
+      if (!cell || typeof cell !== 'object') return cell;
+      const out = { ...cell };
+      if (out.firstValue != null && typeof out.firstValue !== 'string') out.firstValue = String(out.firstValue);
+      if (out.secondValue != null && typeof out.secondValue !== 'string') out.secondValue = String(out.secondValue);
+      return out;
+    }),
+  );
 }
 
 function actionClearsField(step: ParsedStep): boolean {
@@ -1337,11 +1360,13 @@ function buildAllMatchRouter(group: ParsedStep[], ctx: Ctx): any {
   let review = false;
   for (const step of group) {
     const { branches: split } = splitBranches(step);
-    const groups = withOverlay(ctx, variableOverlay(step, ctx), () => {
-      const built = buildConditionGroups(split[0]?.conditionsInput, ctx);
-      review = review || built.review;
-      return resolveFormulas(built.groups, ctx, name) as any[][];
-    });
+    const groups = stringifyConditionGroups(
+      withOverlay(ctx, variableOverlay(step, ctx), () => {
+        const built = buildConditionGroups(split[0]?.conditionsInput, ctx);
+        review = review || built.review;
+        return resolveFormulas(built.groups, ctx, name) as any[][];
+      }),
+    );
     review = review || hasTodoMarker(groups);
     branches.push({
       branchName: branchValueLabel(step),
@@ -1371,7 +1396,7 @@ function buildClearFieldsRouter(group: ParsedStep[], ctx: Ctx): any {
   for (const step of group) {
     const { branches } = splitBranches(step);
     const built = buildConditionGroups(branches[0]?.conditionsInput, ctx);
-    const resolved = resolveFormulas(built.groups, ctx, name) as any[][];
+    const resolved = stringifyConditionGroups(resolveFormulas(built.groups, ctx, name) as any[][]);
     groups.push(...resolved);
     const action = (branches[0]?.children ?? []).find((child) => !child.skip && actionClearsField(child));
     updates.push({
@@ -1387,11 +1412,11 @@ function buildClearFieldsRouter(group: ParsedStep[], ctx: Ctx): any {
   ctx.piecesUsed.add(PIPEFY_PIECE);
   const input = {
     method: 'POST',
-    url: 'https://api.pipefy.com/graphql',
+    url: { url: PIPEFY_GRAPHQL_URL },
     headers: {},
     queryParams: {},
     body_type: 'json',
-    body: { query: `mutation {\n${lines.join('\n')}\n}` },
+    body: { data: { query: `mutation {\n${lines.join('\n')}\n}` } },
   };
   const call = {
     name: callName,
@@ -6020,10 +6045,33 @@ function fillKnownProps(
     copyProp(input, 'sheetId', 'sheet', 'sheet_name');
     if (blankProp(input.spreadsheetId) && !blankProp(sourceInput.spreadsheet_id)) input.spreadsheetId = sourceInput.spreadsheet_id;
     if (blankProp(input.sheetId) && !blankProp(sourceInput.sheet_name)) input.sheetId = sourceInput.sheet_name;
+    if (
+      typeof input.spreadsheetId === 'string' &&
+      input.spreadsheetId.includes('/') &&
+      !input.spreadsheetId.includes('{{')
+    ) {
+      const parts = input.spreadsheetId.split('/').filter(Boolean);
+      if (parts.length >= 2) {
+        input.spreadsheetId = parts[parts.length - 1];
+        input.includeTeamDrives = true;
+      }
+    }
+    if (typeof input.includeTeamDrives === 'string') {
+      const drive = input.includeTeamDrives.trim().toLowerCase();
+      if (!drive || drive === 'my_drive' || drive === 'false') {
+        input.includeTeamDrives = false;
+      } else if (!drive.includes('{{')) {
+        input.includeTeamDrives = true;
+      }
+    }
     copyProp(input, 'values', 'data', 'rows');
     if (blankProp(input.values)) {
       const columns = sheetHeaderValues(input.columns ?? sourceInput.columns);
       if (columns) input.values = columns;
+    }
+    if (target.name === 'google-sheets-insert-multiple-rows') {
+      if (blankProp(input.input_type)) input.input_type = 'column_names';
+      if (blankProp(input.headerRow)) input.headerRow = 1;
     }
     if (
       (target.name === 'insert_row' || target.name === 'update_row' || target.name === 'get-many-rows') &&
@@ -6145,6 +6193,40 @@ function fillKnownProps(
       const phases = input.on_phase_ids;
       if (Array.isArray(phases) && phases.length === 1) input.phaseId = phases[0];
       else if (typeof phases === 'string' && !phases.includes(',')) input.phaseId = phases;
+    }
+  }
+
+  if (target.piece === PIPEFY_PIECE && target.name === 'cardLate') {
+    copyProp(input, 'organizationId', 'organization_id');
+    if (!blankProp(input.organizationId)) delete input.organization_id;
+    copyProp(input, 'pipeId', 'pipe_id');
+    if (!blankProp(input.pipeId)) delete input.pipe_id;
+    if (blankProp(input.phaseId)) {
+      const phases = input.on_phase_ids ?? sourceInput.on_phase_ids;
+      if (Array.isArray(phases)) input.phaseId = phases.map((item) => String(item).trim()).filter(Boolean);
+      else if (!blankProp(phases)) input.phaseId = String(phases).split(',').map((item) => item.trim()).filter(Boolean);
+    }
+    delete input.on_phase_ids;
+    delete input.filter;
+  }
+
+  if (target.piece === '@activepieces/piece-pipedrive' && target.name === 'custom_api_call') {
+    if (blankProp(input.url) && !blankProp(sourceInput.object)) {
+      const obj = String(sourceInput.object).trim().replace(/^\/+/, '');
+      const id = !blankProp(sourceInput.id) && sourceInput.id !== '=skip' ? deepConvert(sourceInput.id, ctx) : null;
+      input.url = { url: id ? `/${obj}/${id}` : `/${obj}` };
+      if (blankProp(input.method)) input.method = 'GET';
+      if (input.headers === undefined) input.headers = {};
+      if (input.queryParams === undefined) {
+        const qp: Record<string, any> = {};
+        if (!id && !blankProp(sourceInput.status) && sourceInput.status !== '=skip') qp.status = deepConvert(sourceInput.status, ctx);
+        if (!id && !blankProp(sourceInput.limit) && sourceInput.limit !== '=skip') qp.limit = deepConvert(sourceInput.limit, ctx);
+        input.queryParams = qp;
+      }
+      delete input.object;
+      delete input.id;
+      delete input.status;
+      delete input.limit;
     }
   }
 
@@ -7808,10 +7890,12 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
     const graphql = pipefyGraphqlUrl(String(input.url ?? ''));
     if (graphql) {
       t = { piece: PIPEFY_PIECE, name: 'custom_api_call', kind: 'action' };
-      input.url = graphql;
+      input.url = { url: graphql };
+      delete input.authType;
+      delete input.authFields;
       ctx.piecesUsed.add(PIPEFY_PIECE);
     }
-    if (/pdf/i.test(`${input.url ?? ''} ${display} ${opKey}`)) input.response_is_binary = true;
+    if (/pdf/i.test(`${httpUrlString(input.url) ?? ''} ${display} ${opKey}`)) input.response_is_binary = true;
   }
   if (
     (t.name === 'tables-update-record' || t.name === 'tables-create-records') &&
@@ -8095,11 +8179,13 @@ function buildRouter(step: ParsedStep, ctx: Ctx): any {
   const branches = split.branches.map((branch) => peelNestedIf(branch));
   const { elseChildren } = split;
   const built = branches.map((branch) => buildConditionGroups(branch.conditionsInput, ctx));
-  const groups = resolveFormulas(
-    built.map((item) => item.groups),
-    ctx,
-    name,
-  ) as any[][][];
+  const groups = (
+    resolveFormulas(
+      built.map((item) => item.groups),
+      ctx,
+      name,
+    ) as any[][][]
+  ).map(stringifyConditionGroups);
   const conditions = groups.map((item) => ({ groups: item }));
   const review = built.some((item) => item.review) || hasTodoMarker(groups);
 
@@ -8184,6 +8270,15 @@ function buildLoop(step: ParsedStep, ctx: Ctx): any {
   }
   if (!step.source || items.includes('TODO')) {
     ctx.todos.push(`LOOP (${name}): definir a lista de itens (items).`);
+    if (!step.source) {
+      pushReviewNote(
+        ctx,
+        'REPEAT',
+        `Passo \`${name}\`. O foreach da receita Workato não traz a lista de origem (\`source\` vazio). Definir o array a percorrer.`,
+        '',
+        name,
+      );
+    }
   }
   if (step.indexPairs?.length && step.source && !items.includes('TODO')) {
     const pairs = nextName(ctx, 'pares');
@@ -8722,7 +8817,7 @@ function buildStatusPoll(step: ParsedStep, ctx: Ctx, name: string, exit: ParsedS
   const firstLoopAction = withStoreScope(ctx, false, () =>
     withOverlay(ctx, variableOverlay(exit, ctx), () => {
       const built = buildConditionGroups(asConditionsInput(exit.input), ctx);
-      const groups = resolveFormulas(built.groups, ctx, name) as any[][];
+      const groups = stringifyConditionGroups(resolveFormulas(built.groups, ctx, name) as any[][]);
       const body = buildChain(
         step.children.filter((child) => child.keyword !== 'while_condition'),
         ctx,
@@ -9627,7 +9722,7 @@ function gateOnTriggerFilter(root: ParsedStep, nextAction: any | undefined, ctx:
 
   const built = buildConditionGroups(root.filter, ctx);
   const name = nextName(ctx, 'trigger_filter');
-  const groups = resolveFormulas(built.groups, ctx, name) as any[][];
+  const groups = stringifyConditionGroups(resolveFormulas(built.groups, ctx, name) as any[][]);
   const review = built.review || hasTodoMarker(groups);
   ctx.todos.push(
     `TRIGGER FILTER (${name}): a receita só dispara quando ${describeFilter(root.filter)} — ` +
@@ -9695,14 +9790,25 @@ function buildTrigger(root: ParsedStep, ctx: Ctx): any {
       if (merged.length === 1) input.fieldIds = merged[0];
       else if (merged.length) input.fieldIds = merged;
     }
-    if (t.name === 'cardFieldUpdated' && root.sourceLabel && blankProp(input.fieldIds)) {
-      pushReviewNote(
-        ctx,
-        'TRIGGER',
-        `O campo observado pelo gatilho (${root.sourceLabel}) não está no flow. Confira se ele ainda existe no pipe. Se a conta não lê o pipe, peça o id da fase do formulário inicial.`,
-        '',
-        'trigger',
-      );
+    if (t.name === 'cardFieldUpdated' && blankProp(input.fieldIds)) {
+      const rawFieldIds = String(root.input?.field_ids ?? '');
+      if (/\bphase_\d+/i.test(rawFieldIds)) {
+        pushReviewNote(
+          ctx,
+          'TRIGGER',
+          `O gatilho Workato escutava \`${rawFieldIds}\` (fase, não id de campo). No iPaaS \`cardFieldUpdated\` exige id numérico de campo — selecione os campos ou troque o gatilho.`,
+          '',
+          'trigger',
+        );
+      } else if (root.sourceLabel) {
+        pushReviewNote(
+          ctx,
+          'TRIGGER',
+          `O campo observado pelo gatilho (${root.sourceLabel}) não está no flow. Confira se ele ainda existe no pipe. Se a conta não lê o pipe, peça o id da fase do formulário inicial.`,
+          '',
+          'trigger',
+        );
+      }
     }
     if (collapseOpKey(opKey) === 'workato_pub_sub/subscribe_to_topic' && t.name === 'catch_webhook') {
       pushReviewNote(ctx, 'TRIGGER', PUBSUB_WEBHOOK_NOTE, '', 'trigger');
@@ -11136,7 +11242,7 @@ function buildConditionalRepeat(step: ParsedStep, ctx: Ctx, name: string, exit: 
   const firstLoopAction = withStoreScope(ctx, false, () =>
     withOverlay(ctx, variableOverlay(exit, ctx), () => {
       const built = buildConditionGroups(asConditionsInput(exit.input), ctx);
-      const groups = resolveFormulas(built.groups, ctx, name) as any[][];
+      const groups = stringifyConditionGroups(resolveFormulas(built.groups, ctx, name) as any[][]);
       const body = buildChain(
         step.children.filter((child) => child.keyword !== 'while_condition'),
         ctx,

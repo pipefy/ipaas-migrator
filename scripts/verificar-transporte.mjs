@@ -73,6 +73,11 @@ function wrapLive(body) {
   const version = body?.version ?? body;
   const trigger = version?.trigger ?? body?.trigger;
   if (!trigger) return null;
+  const notes = Array.isArray(version?.notes)
+    ? version.notes
+    : Array.isArray(body?.notes)
+      ? body.notes
+      : undefined;
   return {
     type: 'SHARED',
     name: version?.displayName ?? body?.displayName,
@@ -83,6 +88,7 @@ function wrapLive(body) {
         trigger,
         valid: version?.valid,
         schemaVersion: version?.schemaVersion ?? '20',
+        ...(notes ? { notes } : {}),
       },
     ],
   };

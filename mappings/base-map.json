@@ -2549,6 +2549,19 @@
         "names.familyName": "lastName"
       }
     },
+    "google_chat/send_message": {
+      "target": {
+        "piece": "@activepieces/piece-googlechat",
+        "name": "sendAMessage",
+        "kind": "action"
+      },
+      "propMap": {
+        "space": "spaceId",
+        "text": "text"
+      },
+      "difficulty": "low",
+      "manual": false
+    },
     "google_sheets/__adhoc_http_action": {
       "target": {
         "piece": "@activepieces/piece-google-sheets",
@@ -4215,11 +4228,73 @@
         "queryParams": {}
       }
     },
+    "pipedrive/create_deal": {
+      "target": {
+        "piece": "@activepieces/piece-pipedrive",
+        "name": "create-deal",
+        "kind": "action"
+      },
+      "propMap": {
+        "title": "title",
+        "stage_id": "stageId",
+        "pipeline_id": "pipelineId",
+        "user_id": "ownerId",
+        "owner_id": "ownerId",
+        "org_id": "organizationId",
+        "organization_id": "organizationId",
+        "person_id": "personId",
+        "value": "dealValue",
+        "currency": "dealValueCurrency",
+        "status": "status",
+        "probability": "probability",
+        "expected_close_date": "expectedCloseDate",
+        "visible_to": "visibleTo"
+      },
+      "difficulty": "low",
+      "manual": false
+    },
     "pipedrive/create_deal_v2": {
       "target": {
         "piece": "@activepieces/piece-pipedrive",
         "name": "create-deal",
         "kind": "action"
+      },
+      "propMap": {
+        "title": "title",
+        "stage_id": "stageId",
+        "pipeline_id": "pipelineId",
+        "user_id": "ownerId",
+        "owner_id": "ownerId",
+        "org_id": "organizationId",
+        "organization_id": "organizationId",
+        "person_id": "personId",
+        "value": "dealValue",
+        "currency": "dealValueCurrency",
+        "status": "status",
+        "probability": "probability",
+        "expected_close_date": "expectedCloseDate",
+        "visible_to": "visibleTo"
+      },
+      "difficulty": "low",
+      "manual": false
+    },
+    "pipedrive/create_note": {
+      "target": {
+        "piece": "@activepieces/piece-pipedrive",
+        "name": "create-note",
+        "kind": "action"
+      },
+      "propMap": {
+        "content": "content",
+        "deal_id": "dealId",
+        "person_id": "personId",
+        "org_id": "organizationId",
+        "organization_id": "organizationId",
+        "lead_id": "leadId",
+        "pinned_to_deal_flag": "pinnedToDeal",
+        "pinned_to_person_flag": "pinnedToPerson",
+        "pinned_to_organization_flag": "pinnedToOrganization",
+        "pinned_to_lead_flag": "pinnedToLead"
       },
       "difficulty": "low",
       "manual": false
@@ -4243,11 +4318,56 @@
       "manual": false,
       "notes": "ou updated_person conforme objeto"
     },
+    "pipedrive/update_deal": {
+      "target": {
+        "piece": "@activepieces/piece-pipedrive",
+        "name": "update-deal",
+        "kind": "action"
+      },
+      "propMap": {
+        "id": "dealId",
+        "deal_id": "dealId",
+        "title": "title",
+        "stage_id": "stageId",
+        "pipeline_id": "pipelineId",
+        "user_id": "ownerId",
+        "owner_id": "ownerId",
+        "org_id": "organizationId",
+        "organization_id": "organizationId",
+        "person_id": "personId",
+        "value": "dealValue",
+        "currency": "dealValueCurrency",
+        "status": "status",
+        "probability": "probability",
+        "expected_close_date": "expectedCloseDate",
+        "visible_to": "visibleTo"
+      },
+      "difficulty": "low",
+      "manual": false
+    },
     "pipedrive/update_deal_v2": {
       "target": {
         "piece": "@activepieces/piece-pipedrive",
         "name": "update-deal",
         "kind": "action"
+      },
+      "propMap": {
+        "id": "dealId",
+        "deal_id": "dealId",
+        "title": "title",
+        "stage_id": "stageId",
+        "pipeline_id": "pipelineId",
+        "user_id": "ownerId",
+        "owner_id": "ownerId",
+        "org_id": "organizationId",
+        "organization_id": "organizationId",
+        "person_id": "personId",
+        "value": "dealValue",
+        "currency": "dealValueCurrency",
+        "status": "status",
+        "probability": "probability",
+        "expected_close_date": "expectedCloseDate",
+        "visible_to": "visibleTo"
       },
       "difficulty": "low",
       "manual": false
@@ -4371,6 +4491,11 @@
         "piece": "@activepieces/piece-pipefy",
         "name": "cardLate",
         "kind": "trigger"
+      },
+      "propMap": {
+        "organization_id": "organizationId",
+        "pipe_id": "pipeId",
+        "on_phase_ids": "phaseId"
       },
       "difficulty": "low",
       "manual": false
@@ -8201,7 +8326,11 @@
       "notes": "piece-shopify nao tem updated_order; mais perto e new_order."
     },
     "pipedrive/get_object": {
-      "target": null,
+      "target": {
+        "piece": "@activepieces/piece-pipedrive",
+        "name": "custom_api_call",
+        "kind": "action"
+      },
       "difficulty": "medium",
       "manual": false
     },
