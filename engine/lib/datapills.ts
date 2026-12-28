@@ -1002,7 +1002,8 @@ export function outputRootSegments(
   if (!root) return [];
   const segs = root.split('.').filter(Boolean);
   if ((pathHead === 'card' || pathHead === 'record') && segs.at(-1) === pathHead) return segs.slice(0, -1);
-  if (segs[0] === 'body' && (pathHead === 'body' || pathHead === 'data')) return segs.slice(0, segs.indexOf(pathHead));
+  const idx = pathHead ? segs.indexOf(pathHead) : -1;
+  if (idx >= 0 && (pathHead === 'body' || pathHead === 'data')) return segs.slice(0, idx);
   return segs;
 }
 

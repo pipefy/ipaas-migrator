@@ -670,7 +670,7 @@ export function collectOutputFirstPills(steps) {
   return out;
 }
 
-const INLINE_SECRET_RE = /(?:Bearer\s+[A-Za-z0-9._~+/=-]{16,}|\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|\b\w*?(?:token|secret|password|passwd|api[_-]?key|apikey|access_token|client_secret)\\?["']?\s*[:=]\s*\\?["'][A-Za-z0-9_\-./+=]{12,}\\?["'])/i;
+const INLINE_SECRET_RE = /(?:Bearer\s+[A-Za-z0-9._~+/=-]{16,}|\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|[?&](?:api[_-]?token|access[_-]?token|api[_-]?key)=[A-Za-z0-9_\-./+=]{12,}|\b\w*?(?:token|secret|password|passwd|api[_-]?key|apikey|access_token|client_secret)\\?["']?\s*[:=]\s*\\?["'][A-Za-z0-9_\-./+=]{12,}\\?["'])/i;
 const SECRET_FIELD_RE = /token|secret|password|passwd|api[_-]?key|authorization|bearer|access[_-]?key/i;
 
 function literalSecretField(key, value) {
@@ -1825,6 +1825,65 @@ export function collectRafaGaps(recipe, flow, steps) {
       'formula ap',
       'ap-formula-v1 replace/remove; confirmar que executa ou mover para Code',
     ));
+  }
+
+  // Guardrails da revisão por ontologias e código-fonte real das pieces (1.12.51):
+  // 1) ____source do Workato nunca pode vazar em settings.input.
+  // 2) google-sheets-insert-multiple-rows exige values.values.
+  // 3) Pipedrive create-deal/update-deal/create-note devolvem envelope `data`;
+  //    custom_api_call devolve `body`.
+  const pipedriveDataSteps = new Set();
+  const pipedriveBodySteps = new Set();
+  for (const step of steps) {
+    const piece = pieceNameOf(step);
+    const op = opNameOf(step);
+    const inp = step?.settings?.input;
+    if (step?.type === 'PIECE' && inp && typeof inp === 'object' && JSON.stringify(inp).includes('"____source"')) {
+      gaps.push(finding(
+        'bloqueia',
+        'source_workato_vazado',
+        `${step.name || 'passo'} manteve chave ____source da Workato em settings.input`,
+        step.name,
+      ));
+    }
+    if (piece === '@activepieces/piece-google-sheets' && op === 'google-sheets-insert-multiple-rows') {
+      const vals = inp?.values;
+      if (vals !== undefined && (!vals || typeof vals !== 'object' || Array.isArray(vals) || !('values' in vals))) {
+        gaps.push(finding(
+          'bloqueia',
+          'sheets_bulk_values',
+          `${step.name || 'passo'} (google-sheets-insert-multiple-rows) precisa enviar values.values`,
+          step.name,
+        ));
+      }
+    }
+    if (piece === '@activepieces/piece-pipedrive' && step?.name) {
+      if (op === 'create-deal' || op === 'update-deal' || op === 'create-note') pipedriveDataSteps.add(step.name);
+      if (op === 'custom_api_call') pipedriveBodySteps.add(step.name);
+    }
+  }
+  if (pipedriveDataSteps.size || pipedriveBodySteps.size) {
+    const allBlob = steps.map((s) => `${stepInputBlob(s)}\n${sourceCodeOf(s)}`).join('\n');
+    const pillRe = /\{\{\s*([a-zA-Z0-9_]+)((?:\s*\[[^\]]+\]|\.[a-zA-Z0-9_]+)+)\s*\}\}/g;
+    let m;
+    const seenEnv = new Set();
+    while ((m = pillRe.exec(allBlob))) {
+      const ref = m[1];
+      const tail = m[2];
+      const need = pipedriveDataSteps.has(ref) ? 'data' : pipedriveBodySteps.has(ref) ? 'body' : null;
+      if (!need) continue;
+      // Aceita ['data'] ou ['output']['data'] (pós-migração v21), e equivalente para 'body'.
+      const ok = new RegExp(`^(?:\\[['"]output['"]\\]|\\.output)?(?:\\[['"]${need}['"]\\]|\\.${need}(?![a-zA-Z0-9_]))`).test(tail);
+      if (!ok && !seenEnv.has(`${ref}:${need}`)) {
+        seenEnv.add(`${ref}:${need}`);
+        gaps.push(finding(
+          'bloqueia',
+          'pipedrive_output_envelope',
+          `pill de ${ref} (Pipedrive) não começa com ['${need}'] (encontrado: ${ref}${tail})`,
+          ref,
+        ));
+      }
+    }
   }
 
   return gaps;

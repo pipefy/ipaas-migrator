@@ -219,6 +219,10 @@ interface Ctx {
   absorbedSteps: Set<ParsedStep>;
   /** Uma nota por flow: organizationId do Pipefy só alimenta o dropdown. */
   pipefyOrgNoted?: boolean;
+  /** Defaults Pipefy inferidos da própria receita (org/pipe únicos e mapa fase→pipe). */
+  pipefyDefaults: { orgId?: string; pipeId?: string; phaseToPipe: Map<string, string> };
+  /** Abas textuais do Google Sheets já anotadas neste flow. */
+  notedSheetNames: Set<string>;
   /** Campos de catch sem equivalente (`retry_count`, `uuid`). */
   catchFieldGaps: Set<string>;
 }
@@ -353,6 +357,16 @@ function bindAs(ctx: Ctx, as: string | undefined, name: string, step: ParsedStep
     });
     return;
   }
+  if (target?.piece === '@activepieces/piece-pipedrive') {
+    if (target.name === 'create-deal' || target.name === 'update-deal' || target.name === 'create-note') {
+      ctx.asToName.set(as, { name, outputRoot: 'data' });
+      return;
+    }
+    if (target.name === 'custom_api_call') {
+      ctx.asToName.set(as, { name, outputRoot: 'body' });
+      return;
+    }
+  }
   const cardsByField =
     target?.name === 'getCardsByFieldValue' && !includeDoneIsFalse(step.input ?? {});
   const recordList = target?.name === 'getRecordsByFieldValue' || target?.name === 'getRecordsByFilter';
@@ -461,8 +475,177 @@ function subflowPropertySettings(actionName: string, input: Record<string, any>)
   return ps;
 }
 
-function settingsFor(pieceName: string, actionName: string, input: Record<string, any>): Record<string, any> {
-  return pieceName === SUBFLOW_PIECE ? subflowPropertySettings(actionName, input) : propertySettings(input);
+function withDynamicDropdownSettings(
+  ctx: Ctx,
+  target: MapTarget,
+  input: Record<string, any>,
+  base: Record<string, any>,
+): Record<string, any> {
+  const propTypes = targetPropTypes(ctx, target);
+  for (const [key, value] of Object.entries(input)) {
+    const type = propTypes.get(key);
+    if ((type === 'DROPDOWN' || type === 'MULTI_SELECT_DROPDOWN') && hasDynamicPillValue(value)) {
+      base[key] = { type: 'DYNAMIC' };
+    }
+  }
+  return base;
+}
+
+function settingsFor(
+  pieceName: string,
+  actionName: string,
+  input: Record<string, any>,
+  ctx?: Ctx,
+  kind: 'action' | 'trigger' = 'action',
+): Record<string, any> {
+  const base = pieceName === SUBFLOW_PIECE ? subflowPropertySettings(actionName, input) : propertySettings(input);
+  return ctx ? withDynamicDropdownSettings(ctx, { piece: pieceName, name: actionName, kind }, input, base) : base;
+}
+
+function jsItemPath(path: string[]): string {
+  if (!path.length) return 'item';
+  return `item?.${path.map((part) => `[${JSON.stringify(part)}]`).join('?.')}`;
+}
+
+interface BatchMapField {
+  key: string;
+  kind: 'item' | 'fixed';
+  path?: string[];
+  value?: unknown;
+}
+
+function legacyDataPillPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const m = value.trim().match(/^#\{_\('data\.([^']+)'\)\}$/);
+  return m ? m[1]! : null;
+}
+
+function parseBatchObjectFields(
+  obj: Record<string, unknown>,
+  stripColPrefix: boolean,
+): { source: string; fields: BatchMapField[] } | null {
+  const explicit = obj[SOURCE_KEY];
+  const source =
+    typeof explicit === 'string' && (explicit.includes('_dp(') || legacyDataPillPath(explicit))
+      ? explicit
+      : inferBatchSource(obj);
+  if (!source) return null;
+  const legacySourcePath = legacyDataPillPath(source);
+  const fields: BatchMapField[] = [];
+  for (const [rawKey, value] of Object.entries(obj)) {
+    if (rawKey === SOURCE_KEY || value === '=skip') continue;
+    const key = stripColPrefix ? rawKey.replace(/^col_/, '') : rawKey;
+    const suffix = itemSuffix(value);
+    if (suffix && typeof value === 'string' && PURE_DP.test(value)) {
+      fields.push({ key, kind: 'item', path: suffix });
+      continue;
+    }
+    const legacyVal = legacySourcePath ? legacyDataPillPath(value) : null;
+    if (legacyVal && legacyVal.startsWith(`${legacySourcePath}.first.`)) {
+      const rest = legacyVal.slice(`${legacySourcePath}.first.`.length).split('.').filter(Boolean);
+      if (rest.length) {
+        fields.push({ key, kind: 'item', path: rest });
+        continue;
+      }
+    }
+    if (!blankProp(value)) {
+      fields.push({ key, kind: 'fixed', value });
+    }
+  }
+  return fields.length ? { source, fields } : null;
+}
+
+function buildBatchMapCodeStep(
+  ctx: Ctx,
+  display: string,
+  entries: Array<{ outKey: string; source: string; fields: BatchMapField[] }>,
+): string {
+  const codeName = reserveName(ctx, `list_map_${++ctx.nameSeq}`);
+  const rawInputs: Record<string, unknown> = {};
+  const lines: string[] = [
+    'export const code = async (inputs) => {',
+    '  const toArray = (v) => {',
+    "    if (Array.isArray(v)) return v;",
+    "    if (typeof v === 'string' && v.trim().startsWith('[')) { try { return JSON.parse(v); } catch { return []; } }",
+    '    return [];',
+    '  };',
+  ];
+  const returnKeys: string[] = [];
+  entries.forEach((entry, idx) => {
+    const srcInputKey = entries.length === 1 ? 'source' : `source_${idx}`;
+    rawInputs[srcInputKey] = entry.source;
+    const props: string[] = [];
+    entry.fields.forEach((f, fIdx) => {
+      if (f.kind === 'item') {
+        props.push(`      ${JSON.stringify(f.key)}: ${jsItemPath(f.path ?? [])},`);
+      } else {
+        const fixedKey = `fixed_${idx}_${fIdx}`;
+        rawInputs[fixedKey] = f.value;
+        props.push(`      ${JSON.stringify(f.key)}: inputs[${JSON.stringify(fixedKey)}],`);
+      }
+    });
+    const varName = `list_${idx}`;
+    lines.push(`  const ${varName} = toArray(inputs[${JSON.stringify(srcInputKey)}]).map((raw) => {`);
+    lines.push("    const item = typeof raw === 'string' && raw.trim().startsWith('{') ? JSON.parse(raw) : raw;");
+    lines.push('    return {');
+    lines.push(...props);
+    lines.push('    };');
+    lines.push('  });');
+    returnKeys.push(`    ${JSON.stringify(entry.outKey)}: ${varName},`);
+  });
+  lines.push('  return {');
+  lines.push(...returnKeys);
+  lines.push('  };');
+  lines.push('};');
+
+  const input = resolveFormulas(deepConvert(rawInputs, ctx), ctx, codeName, rawInputs);
+  ctx.pendingCode.push(codeStep(codeName, display, input, lines.join('\n'), !hasTodoMarker(input)));
+  return codeName;
+}
+
+/**
+ * Converte objetos de lista com `____source` dentro de `callFlow`/`returnResponse`
+ * em um passo Code `.map(...)` anterior, evitando vazar `____source` e `[0]`.
+ */
+function expandSubflowBatchLists(
+  value: unknown,
+  ctx: Ctx,
+  stepName: string,
+): unknown {
+  const entries: Array<{ outKey: string; source: string; fields: BatchMapField[] }> = [];
+  const placeholders = new Map<string, string>();
+  const walk = (node: unknown, pathLabel: string): unknown => {
+    if (Array.isArray(node)) return node.map((item, i) => walk(item, `${pathLabel}_${i}`));
+    if (!node || typeof node !== 'object') return node;
+    const obj = node as Record<string, unknown>;
+    if (SOURCE_KEY in obj) {
+      const parsed = parseBatchObjectFields(obj, false);
+      if (parsed) {
+        const outKey = pathLabel || `list_${entries.length}`;
+        const token = `__SUBFLOW_LIST_PLACEHOLDER_${entries.length}__`;
+        entries.push({ outKey, source: parsed.source, fields: parsed.fields });
+        placeholders.set(token, outKey);
+        return token;
+      }
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) out[k] = walk(v, k);
+    return out;
+  };
+  const replaced = walk(value, '');
+  if (!entries.length) return value;
+  const codeName = buildBatchMapCodeStep(ctx, `Montar listas (${stepName})`, entries);
+  const substitute = (node: unknown): unknown => {
+    if (typeof node === 'string' && placeholders.has(node)) {
+      const outKey = placeholders.get(node)!;
+      const escaped = outKey.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      return `{{${codeName}['${escaped}']}}`;
+    }
+    if (Array.isArray(node)) return node.map(substitute);
+    if (!node || typeof node !== 'object') return node;
+    return Object.fromEntries(Object.entries(node as Record<string, unknown>).map(([k, v]) => [k, substitute(v)]));
+  };
+  return substitute(replaced);
 }
 
 function applySubflowAction(
@@ -480,12 +663,14 @@ function applySubflowAction(
       ctx.todos.push(`SUBFLOW (${name}): ${shaped.flowIdNote}`);
       pushReviewNote(ctx, 'SUBFLOW', shaped.flowIdNote, '', name);
     }
-    shaped.input.flowProps = resolveFormulas(deepConvert(shaped.input.flowProps, ctx), ctx, name, sourceInput.parameters);
+    const expanded = expandSubflowBatchLists(shaped.input.flowProps, ctx, name);
+    shaped.input.flowProps = resolveFormulas(deepConvert(expanded, ctx), ctx, name, sourceInput.parameters);
     return shaped.input;
   }
   if (actionName === 'returnResponse') {
     const shaped = shapeReturnResponse(sourceInput, ctx.subflowResultLabels);
-    shaped.response = resolveFormulas(deepConvert(shaped.response, ctx), ctx, name, sourceInput.result);
+    const expanded = expandSubflowBatchLists(shaped.response, ctx, name);
+    shaped.response = resolveFormulas(deepConvert(expanded, ctx), ctx, name, sourceInput.result);
     return shaped;
   }
   return null;
@@ -2840,6 +3025,79 @@ function noteStartFormPhase(trigger: any, ctx: Ctx): void {
 }
 
 /**
+ * Google Sheets no Activepieces converte `sheetId` com `Number(inputSheetId)`.
+ * A Workato exporta o nome da aba ("Página1"), o que vira NaN em runtime.
+ */
+function noteGoogleSheetsTextSheetId(trigger: any, ctx: Ctx): void {
+  const hits: Array<{ step: string; sheet: string }> = [];
+  const visit = (step: any): void => {
+    if (!step || typeof step !== 'object') return;
+    const input = step.settings?.input;
+    if (step.settings?.pieceName === GOOGLE_SHEETS_PIECE && input && typeof input.sheetId === 'string') {
+      const sheet = input.sheetId.trim();
+      if (sheet && !/^\d+$/.test(sheet) && !sheet.includes('{{')) {
+        hits.push({ step: step.name, sheet });
+      }
+    }
+    visit(step.nextAction);
+    visit(step.firstLoopAction);
+    for (const child of step.children ?? []) visit(child);
+    visit(step.onFailureAction);
+    visit(step.continueOnFailureBranches?.onSuccess);
+    visit(step.continueOnFailureBranches?.onFailure);
+  };
+  visit(trigger);
+  if (!hits.length) return;
+  const list = hits.map((h) => `${h.step} ("${h.sheet}")`).join(', ');
+  pushReviewNote(
+    ctx,
+    'PROP',
+    [
+      `Google Sheets exige o ID numérico da aba (\`sheetId\`, ex.: \`0\`), mas a Workato exportou o nome textual: ${list}.`,
+      'Abra cada passo no iPaaS e selecione a aba no dropdown antes de ligar; texto gera `NaN` em runtime.',
+    ].join('\n\n'),
+    '',
+    hits[0]!.step,
+  );
+}
+
+/**
+ * Pipedrive `custom_api_call` usa base `/api/v2`. Endpoints de arquivos (`/files`) pertencem à `/api/v1`
+ * e uploads `form_data` precisam conferência da URL completa e do campo de arquivo.
+ */
+function notePipedriveCustomApiV1(trigger: any, ctx: Ctx): void {
+  const hits: string[] = [];
+  const visit = (step: any): void => {
+    if (!step || typeof step !== 'object') return;
+    const input = step.settings?.input;
+    if (step.settings?.pieceName === '@activepieces/piece-pipedrive' && step.settings?.actionName === 'custom_api_call' && input) {
+      const url = typeof input.url === 'string' ? input.url : String(input.url?.url ?? '');
+      if (input.body_type === 'form_data' || /(^|\/)files(\?|$)/i.test(url)) {
+        hits.push(step.name);
+      }
+    }
+    visit(step.nextAction);
+    visit(step.firstLoopAction);
+    for (const child of step.children ?? []) visit(child);
+    visit(step.onFailureAction);
+    visit(step.continueOnFailureBranches?.onSuccess);
+    visit(step.continueOnFailureBranches?.onFailure);
+  };
+  visit(trigger);
+  if (!hits.length) return;
+  pushReviewNote(
+    ctx,
+    'HTTP',
+    [
+      `Pipedrive \`custom_api_call\` usa \`/api/v2\` como base, mas os passos ${hits.join(', ')} chamam endpoint de arquivos (\`/files\`, API v1) ou upload multipart.`,
+      'Confirme a URL completa (`https://<dominio>.pipedrive.com/api/v1/...`) e o payload de arquivo (ou troque pela ação nativa Attach File) antes de ligar.',
+    ].join('\n\n'),
+    '',
+    hits[0],
+  );
+}
+
+/**
  * Código Workato recebia o índice do foreach contando de 0; o `['index']` do loop do iPaaS conta de 1.
  * O Code pronto volta o input para base 0 antes do corpo. Stub fica para a tradução.
  */
@@ -4261,14 +4519,46 @@ function csvSeparator(raw: unknown): string {
 }
 
 /**
+ * Quando um objeto de lote Workato omite `____source` mas suas colunas usam pills
+ * `current_item` da mesma coleção, sintetiza a pill da coleção-base.
+ */
+function inferBatchSource(obj: Record<string, unknown>): string | null {
+  const explicit = obj[SOURCE_KEY];
+  if (typeof explicit === 'string' && explicit.includes('_dp(')) return explicit;
+  let sharedKey: string | null = null;
+  let sharedPill: string | null = null;
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === SOURCE_KEY || typeof value !== 'string') continue;
+    const match = value.match(/_dp\('(.+?)'\)/);
+    if (!match) continue;
+    try {
+      const dp = JSON.parse(match[1]!);
+      if (!Array.isArray(dp?.path)) continue;
+      const at = dp.path.findIndex(
+        (p: unknown) => p && typeof p === 'object' && (p as any).path_element_type === 'current_item',
+      );
+      if (at < 0) continue;
+      const prefix = dp.path.slice(0, at);
+      const sig = JSON.stringify({ provider: dp.provider, line: dp.line, path: prefix });
+      if (sharedKey && sharedKey !== sig) return null;
+      sharedKey = sig;
+      sharedPill = `#{_dp('${JSON.stringify({ pill_type: 'output', provider: dp.provider, line: dp.line, path: prefix })}')}`;
+    } catch {
+      continue;
+    }
+  }
+  return sharedPill;
+}
+
+/**
  * `lines.____source` repete a linha por item da lista; `var_get[0]` leria só o primeiro.
  * Coluna com texto e `current_item` misturados não cabe no map: segue no piece-csv.
  */
 function csvLinesPlan(input: Record<string, any> | undefined): CsvLinesPlan | null {
   const lines = input?.lines;
   if (!lines || typeof lines !== 'object' || Array.isArray(lines)) return null;
-  const source = lines[SOURCE_KEY];
-  if (typeof source !== 'string' || !source.includes('_dp(')) return null;
+  const source = inferBatchSource(lines as Record<string, unknown>);
+  if (!source) return null;
   const rawLabels = String(input?.column_labels ?? '');
   const labels = rawLabels === '' ? [] : rawLabels.split(/\r?\n/);
   const slots: CsvLineColumn[] = [];
@@ -6111,6 +6401,12 @@ function fillKnownProps(
     copySource(input, sourceInput, ctx, 'start_date_time', 'start');
     copyProp(input, 'send_notifications', 'sendNotifications');
     copySource(input, sourceInput, ctx, 'send_notifications', 'sendNotifications');
+    delete input.sendNotifications;
+    delete input.id;
+    delete input.start;
+    delete input.end_duration;
+    delete input.time_zone;
+    delete input.summary;
   }
   if (target.piece === '@activepieces/piece-google-calendar' && target.name === 'new_or_updated_event') {
     copyProp(input, 'calendar_id', 'id');
@@ -6227,6 +6523,52 @@ function fillKnownProps(
       delete input.id;
       delete input.status;
       delete input.limit;
+    }
+    const rawUrl = typeof input.url === 'string' ? input.url : typeof input.url?.url === 'string' ? input.url.url : '';
+    if (rawUrl) {
+      let cleanUrl = rawUrl.trim();
+      // Remove api_token literal da query: a conexão OAuth do Pipedrive já envia Authorization Bearer.
+      cleanUrl = cleanUrl
+        .replace(/([?&])api_token=[^&#{}]*/gi, '$1')
+        .replace(/\?&/, '?')
+        .replace(/[?&]$/, '');
+      if (cleanUrl && !/^https?:\/\//i.test(cleanUrl) && !cleanUrl.startsWith('/') && !cleanUrl.startsWith('{{')) {
+        cleanUrl = `/${cleanUrl}`;
+      }
+      input.url = { url: cleanUrl };
+    }
+    const method = typeof input.method === 'string' ? input.method.toUpperCase() : '';
+    if (BODYLESS_METHODS.has(method) && input.body !== undefined) {
+      const payload = isBodyDataEnvelope(input.body) ? input.body.data : input.body;
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const qp: Record<string, any> =
+          input.queryParams && typeof input.queryParams === 'object' && !Array.isArray(input.queryParams)
+            ? { ...input.queryParams }
+            : {};
+        for (const [k, v] of Object.entries(payload as Record<string, unknown>)) {
+          if (v !== undefined && v !== '' && !(k in qp)) qp[k] = v;
+        }
+        input.queryParams = qp;
+      }
+      delete input.body;
+      delete input.body_type;
+    } else if (input.body !== undefined) {
+      const reqType = String(sourceInput.request_type ?? '').trim().toLowerCase();
+      if (reqType === 'multipart') {
+        const payload = isBodyDataEnvelope(input.body) ? input.body.data : input.body;
+        if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          const flat: Record<string, any> = {};
+          for (const [k, v] of Object.entries(payload as Record<string, any>)) {
+            if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) flat[k] = v.value;
+            else flat[k] = v;
+          }
+          input.body = { data: flat };
+        }
+        input.body_type = 'form_data';
+      } else {
+        if (!isBodyDataEnvelope(input.body)) input.body = { data: input.body };
+        if (blankProp(input.body_type)) input.body_type = looksLikeJson(input.body.data) ? 'json' : 'raw';
+      }
     }
   }
 
@@ -6437,6 +6779,7 @@ function fillKnownProps(
     if (!blankProp(input.organizationId)) delete input.organization_id;
     copyProp(input, 'databaseId', 'table_id');
     if (!blankProp(input.databaseId)) delete input.table_id;
+    delete input.order_direction;
     if (blankProp(input.includeDone) && !blankProp(input.include_done)) {
       const flag = asEnableFlag(input.include_done);
       if (typeof flag === 'boolean') {
@@ -6546,6 +6889,23 @@ function fillKnownProps(
     if (!blankProp(input.phaseId)) delete input.phase_id;
     if (!blankProp(input.pipeId)) delete input.pipe_id;
     if (!blankProp(input.organizationId)) delete input.organization_id;
+    if (blankProp(input.organizationId) && ctx.pipefyDefaults.orgId) {
+      input.organizationId = ctx.pipefyDefaults.orgId;
+    }
+    if (blankProp(input.pipeId)) {
+      const phaseKey = input.phaseId != null ? String(input.phaseId).trim() : '';
+      const fromPhase = phaseKey ? ctx.pipefyDefaults.phaseToPipe.get(phaseKey) : undefined;
+      if (fromPhase) input.pipeId = fromPhase;
+      else if (ctx.pipefyDefaults.pipeId) input.pipeId = ctx.pipefyDefaults.pipeId;
+    }
+  }
+  if (
+    target.piece === PIPEFY_PIECE &&
+    (target.name === 'cardFieldUpdated' || target.name === 'recordFieldUpdated') &&
+    blankProp(input.organizationId) &&
+    ctx.pipefyDefaults.orgId
+  ) {
+    input.organizationId = ctx.pipefyDefaults.orgId;
   }
   if (target.piece === PIPEFY_PIECE && target.name === 'deleteCard') {
     copySource(input, sourceInput, ctx, 'cardId', 'Card_ID', 'card_id');
@@ -6671,6 +7031,43 @@ function fillSheetsInsertRow(
   if (target.piece !== GOOGLE_SHEETS_PIECE || target.name !== 'insert_row') return input;
   if (input.first_row_headers !== undefined) return input;
   if (sheetsTopLeftCols(sourceInput)) input.first_row_headers = false;
+  return input;
+}
+
+/**
+ * `google-sheets-insert-multiple-rows` lê `values.values` em runtime.
+ * Quando a Workato manda `rows` com `____source` ou `current_item`, gera um passo Code
+ * anterior que monta o array de objetos (`input_type: 'json'`, `values: { values: "{{code['rows']}}" }`).
+ * Sem lista, envelopa o objeto de linha única em `values: { values: [...] }`.
+ */
+function fillSheetsBulkRows(
+  target: MapTarget,
+  input: Record<string, any>,
+  sourceInput: Record<string, any>,
+  ctx: Ctx,
+  stepName: string,
+): Record<string, any> {
+  if (target.piece !== GOOGLE_SHEETS_PIECE || target.name !== 'google-sheets-insert-multiple-rows') return input;
+  const rawRows = sourceInput.rows ?? sourceInput.data;
+  if (rawRows && typeof rawRows === 'object' && !Array.isArray(rawRows)) {
+    const parsed = parseBatchObjectFields(rawRows as Record<string, unknown>, true);
+    if (parsed) {
+      const codeName = buildBatchMapCodeStep(ctx, `Montar linhas da planilha (${stepName})`, [
+        { outKey: 'rows', source: parsed.source, fields: parsed.fields },
+      ]);
+      input.input_type = 'json';
+      input.values = { values: `{{${codeName}['rows']}}` };
+      return input;
+    }
+    if (input.values && typeof input.values === 'object' && !Array.isArray(input.values) && !('values' in input.values)) {
+      const row: Record<string, any> = {};
+      for (const [k, v] of Object.entries(input.values as Record<string, any>)) {
+        if (k === SOURCE_KEY) continue;
+        row[k.replace(/^col_/, '')] = v;
+      }
+      input.values = { values: [row] };
+    }
+  }
   return input;
 }
 
@@ -7656,6 +8053,7 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
     }
   }
   input = fillSheetsInsertRow(t, input, sourceInput);
+  input = fillSheetsBulkRows(t, input, sourceInput, ctx, name);
   input = fillSheetsFindRows(t, input, sourceInput, ctx);
   input = fillKnownProps(t, input, sourceInput, ctx);
   if (
@@ -7943,10 +8341,10 @@ function buildAction(step: ParsedStep, ctx: Ctx): any {
       pieceVersion: pieceVersion(ctx, t.piece),
       propertySettings:
         t.piece === PIPEFY_PIECE
-          ? pipefyPropertySettings(input, step.inputFields)
+          ? withDynamicDropdownSettings(ctx, t, input, pipefyPropertySettings(input, step.inputFields))
           : t.piece === TEAMS_PIECE
             ? teamsPropertySettings(ctx, t.name, input)
-            : settingsFor(t.piece, t.name, input),
+            : settingsFor(t.piece, t.name, input, ctx, 'action'),
       errorHandlingOptions: pipefyStep
         ? { retryOnFailure: { value: true }, continueOnFailure: { value: false } }
         : ERR(),
@@ -9852,7 +10250,7 @@ function buildTrigger(root: ParsedStep, ctx: Ctx): any {
       nextAction,
       type: 'PIECE_TRIGGER',
       settings: {
-        propertySettings: settingsFor(t.piece, t.name, input),
+        propertySettings: settingsFor(t.piece, t.name, input, ctx, 'trigger'),
         pieceName: t.piece,
         pieceVersion: pieceVersion(ctx, t.piece),
         triggerName: t.name,
@@ -9887,11 +10285,11 @@ function buildTrigger(root: ParsedStep, ctx: Ctx): any {
     nextAction,
     type: 'PIECE_TRIGGER',
     settings: {
-      propertySettings: {},
+      propertySettings: { authType: { type: 'MANUAL' } },
       pieceName: WEBHOOK_PIECE,
       pieceVersion: pieceVersion(ctx, WEBHOOK_PIECE),
       triggerName: 'catch_webhook',
-      input: {},
+      input: { authType: 'none' },
     },
     lastUpdatedDate: NOW,
   };
@@ -10503,6 +10901,41 @@ function recipeUsesTeams(step: ParsedStep): boolean {
   return step.children?.some(recipeUsesTeams) ?? false;
 }
 
+function collectPipefyDefaults(
+  root: ParsedStep,
+  phasesByPipe: PipePhase[],
+): { orgId?: string; pipeId?: string; phaseToPipe: Map<string, string> } {
+  const orgs = new Set<string>();
+  const pipes = new Set<string>();
+  const phaseToPipe = new Map<string, string>();
+  const phaseConflicts = new Set<string>();
+  for (const entry of phasesByPipe) {
+    const prev = phaseToPipe.get(entry.phaseId);
+    if (prev && prev !== entry.pipeId) {
+      phaseToPipe.delete(entry.phaseId);
+      phaseConflicts.add(entry.phaseId);
+    } else if (!phaseConflicts.has(entry.phaseId)) {
+      phaseToPipe.set(entry.phaseId, entry.pipeId);
+    }
+  }
+  const visit = (step: ParsedStep): void => {
+    const op = collapseOpKey(step.opKey ?? `${step.provider ?? ''}/${step.name ?? ''}`);
+    if (op.startsWith('pipefy/') && step.input) {
+      const org = step.input.organization_id;
+      if (org != null && String(org).trim() && !String(org).includes('#{')) orgs.add(String(org).trim());
+      const pipe = step.input.pipe_id;
+      if (pipe != null && String(pipe).trim() && !String(pipe).includes('#{')) pipes.add(String(pipe).trim());
+    }
+    step.children?.forEach(visit);
+  };
+  visit(root);
+  return {
+    ...(orgs.size === 1 ? { orgId: [...orgs][0] } : {}),
+    ...(pipes.size === 1 ? { pipeId: [...pipes][0] } : {}),
+    phaseToPipe,
+  };
+}
+
 export function buildFlow(recipe: ParsedRecipe, merged: Record<string, MapEntry>, kb: Kb): BuildResult {
   NOW = new Date().toISOString();
   const ctx: Ctx = {
@@ -10535,6 +10968,8 @@ export function buildFlow(recipe: ParsedRecipe, merged: Record<string, MapEntry>
     storeWriteTrackers: [],
     subflowResultLabels: new Map(),
     phasesByPipe: recipe.phasesByPipe ?? [],
+    pipefyDefaults: collectPipefyDefaults(recipe.root, recipe.phasesByPipe ?? []),
+    notedSheetNames: new Set(),
     connectionsByProvider: recipe.connectionsByProvider ?? {},
     projectVariables: new Map(),
     notedDataTableIds: new Set(),
@@ -10560,6 +10995,8 @@ export function buildFlow(recipe: ParsedRecipe, merged: Record<string, MapEntry>
   const trigger = buildTrigger(recipe.root, ctx);
   liftFlowSecrets(trigger, ctx);
   noteStartFormPhase(trigger, ctx);
+  noteGoogleSheetsTextSheetId(trigger, ctx);
+  notePipedriveCustomApiV1(trigger, ctx);
   notePipefyApiInCode(trigger, ctx);
   rebaseForeachIndexInCode(trigger);
   notePendingJobContext(ctx, lastStepName(trigger));

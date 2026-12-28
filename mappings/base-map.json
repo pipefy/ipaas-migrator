@@ -2618,6 +2618,13 @@
         "name": "googlesheets_new_row_added",
         "kind": "trigger"
       },
+      "propMap": {
+        "spreadsheet": "spreadsheetId",
+        "spreadsheet_id": "spreadsheetId",
+        "sheet": "sheetId",
+        "sheet_name": "sheetId",
+        "team_drives": "includeTeamDrives"
+      },
       "difficulty": "low",
       "manual": false
     },
@@ -2626,6 +2633,13 @@
         "piece": "@activepieces/piece-google-sheets",
         "name": "googlesheets_new_row_added",
         "kind": "trigger"
+      },
+      "propMap": {
+        "spreadsheet": "spreadsheetId",
+        "spreadsheet_id": "spreadsheetId",
+        "sheet": "sheetId",
+        "sheet_name": "sheetId",
+        "team_drives": "includeTeamDrives"
       },
       "difficulty": "low",
       "manual": false
@@ -2636,6 +2650,13 @@
         "name": "googlesheets_new_row_added",
         "kind": "trigger"
       },
+      "propMap": {
+        "spreadsheet": "spreadsheetId",
+        "spreadsheet_id": "spreadsheetId",
+        "sheet": "sheetId",
+        "sheet_name": "sheetId",
+        "team_drives": "includeTeamDrives"
+      },
       "difficulty": "low",
       "manual": false
     },
@@ -2644,6 +2665,13 @@
         "piece": "@activepieces/piece-google-sheets",
         "name": "google-sheets-new-or-updated-row",
         "kind": "trigger"
+      },
+      "propMap": {
+        "spreadsheet": "spreadsheetId",
+        "spreadsheet_id": "spreadsheetId",
+        "sheet": "sheetId",
+        "sheet_name": "sheetId",
+        "team_drives": "includeTeamDrives"
       },
       "difficulty": "low",
       "manual": false
@@ -2671,6 +2699,13 @@
         "name": "google-sheets-new-or-updated-row",
         "kind": "trigger"
       },
+      "propMap": {
+        "spreadsheet": "spreadsheetId",
+        "spreadsheet_id": "spreadsheetId",
+        "sheet": "sheetId",
+        "sheet_name": "sheetId",
+        "team_drives": "includeTeamDrives"
+      },
       "difficulty": "low",
       "manual": false
     },
@@ -2679,6 +2714,13 @@
         "piece": "@activepieces/piece-google-sheets",
         "name": "google-sheets-new-or-updated-row",
         "kind": "trigger"
+      },
+      "propMap": {
+        "spreadsheet": "spreadsheetId",
+        "spreadsheet_id": "spreadsheetId",
+        "sheet": "sheetId",
+        "sheet_name": "sheetId",
+        "team_drives": "includeTeamDrives"
       },
       "difficulty": "low",
       "manual": false
@@ -4221,7 +4263,8 @@
       "manual": false,
       "propMap": {
         "path": "url",
-        "verb": "method"
+        "verb": "method",
+        "input.data": "body"
       },
       "fixedProps": {
         "headers": {},
@@ -7561,6 +7604,13 @@
         "piece": "@activepieces/piece-google-sheets",
         "name": "google-sheets-new-or-updated-row",
         "kind": "trigger"
+      },
+      "propMap": {
+        "spreadsheet": "spreadsheetId",
+        "spreadsheet_id": "spreadsheetId",
+        "sheet": "sheetId",
+        "sheet_name": "sheetId",
+        "team_drives": "includeTeamDrives"
       },
       "difficulty": "low",
       "manual": false

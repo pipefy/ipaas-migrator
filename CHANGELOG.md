@@ -6,12 +6,22 @@ Há dois arquivos no histórico. O kit sem navegador saiu de linha em 23 set 202
 
 | Kit | Versão atual | Arquivo |
 | --- | --- | --- |
-| Com navegador (vigente) | 0.7.30 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
+| Com navegador (vigente) | 0.7.31 | [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator) `main` |
 | Sem navegador | descontinuado (0.4.3) | não empacota mais |
 
 O Cloud Agent e as skills do pipe interno têm outro histórico, no repositório: `docs/CHANGELOG.md`.
 
 Cada bloco abaixo descreve o tarball daquela data. O motor dentro do pacote é a foto do repositório na hora do `npm run pack-cliente`. O kit vigente para quem migra é o `main` de [github.com/pipefy/ipaas-migrator](https://github.com/pipefy/ipaas-migrator).
+
+## 0.7.31 — 28 dez 2026
+
+Revisão pelas ontologias e código-fonte real das pieces no motor e no verificador (Pipedrive, Google Sheets, subflows, CSV, Pipefy e dropdowns dinâmicos).
+
+- Pipedrive: envelopes de saída `data` (`create-deal`, `update-deal`, `create-note`) e `body` (`custom_api_call`), preservação de `input.data` no `body`/`queryParams`, remoção de `api_token` literal da URL e normalização de paths relativos com nota para `/files` (v1) e multipart.
+- Google Sheets: `insert-multiple-rows` emite Code anterior + `input_type: "json"` + `values.values`; triggers descartam props cruas do Workato; `sheetId` textual ganha nota pedindo seleção da aba numérica.
+- Subflows e CSV: listas com `____source` (ou `current_item`) viram Code `.map(...)` anterior sem vazar `____source`.
+- Pipefy (`getCardsByPhase` herda `organizationId`/`pipeId`, `getRecordsByFilter` remove `order_direction`), Google Calendar (remove chaves Workato duplicadas), `catch_webhook` placeholder (`authType: "none"`), `propertySettings` `DYNAMIC` em dropdowns com datapill e novos guardrails no verificador.
+- `migrador-workato-cliente-navegador-0.7.31.tgz`
 
 ## 0.7.30 — 28 dez 2026
 
